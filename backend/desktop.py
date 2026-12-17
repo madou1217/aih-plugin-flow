@@ -319,9 +319,9 @@ class Desktop:
                 client_id, secret = parse_client(client)
                 with cloud.db.mutex:
                     cloud._open()
-                    account = cloud.db.get('account')
-                    check(not account or account['client'] == digest(client_id),
-                          '已有授权账号使用其他客户端，请先撤销原授权再更换客户端', 'IDENTITY')
+                    rows = cloud.accounts()
+                    check(not any(row.get('client') != digest(client_id) for row in rows.values()),
+                          '已有授权账号使用其他客户端，请先撤销全部授权再更换客户端', 'IDENTITY')
                     check(not any(j['remote'] for j in cloud.db.jobs(active=True)),
                           '云端任务仍在运行，请稍后配置', 'BUSY')
                     existing = vault.lookup('desktop:' + client_id)

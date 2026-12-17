@@ -14,7 +14,8 @@ ACTIONS = {
     'cloudStatus': ('环境状态', ()),
     'colabSetup': ('配置 Google 桌面客户端', ()),
     'colabAuthorize': ('授权 Colab', ('scope',)),
-    'colabRevoke': ('撤销 Colab 授权', ()),
+    'colabSelectAccount': ('切换当前 Colab 账号', ('accountId',)),
+    'colabRevoke': ('撤销当前账号 Colab 授权', ()),
     'colabRefresh': ('刷新 Colab 资源', ()),
     'colabCreate': ('创建 Colab 实例', ('spec', 'maxMinutes', 'releasePolicy')),
     'colabRelease': ('释放自建实例', ('runtimeId',)),
@@ -29,6 +30,53 @@ AUTH = ('colabAuthorize', 'colabRevoke')
 CONTROL = ('cloudCancel', 'cloudReconcile')
 RECONCILABLE = ('colabCreate', 'colabRelease', 'jupyterConnect', 'jupyterExecute', 'jupyterDisconnect')
 DEVICE = socket.gethostname()[:128]
+
+
+def account_rows(db):
+    rows = db.get('accounts')
+    if isinstance(rows, dict):
+        return {k: v for k, v in rows.items() if isinstance(v, dict) and v.get('id') == k}
+    legacy = db.get('account')
+    if isinstance(legacy, dict) and isinstance(legacy.get('id'), str) and legacy['id']:
+        return {legacy['id']: legacy}
+    return {}
+
+
+def active_account(db):
+    rows = account_rows(db)
+    active = db.get('activeAccount')
+    if isinstance(active, str) and active in rows:
+        return rows[active]
+    return next(iter(rows.values()), None)
+
+
+def account_data(db, account, key, default=None):
+    return db.get(key + ':' + account['id'], default) if account else default
+
+
+def migrate_accounts(db):
+    """Move the legacy single account and global refresh data to per-account keys."""
+    with db.transaction():
+        rows = db.get('accounts')
+        if not isinstance(rows, dict):
+            legacy = db.get('account')
+            rows = {}
+            if isinstance(legacy, dict) and isinstance(legacy.get('id'), str) and legacy['id']:
+                rows[legacy['id']] = legacy
+                for key, empty in (('subscription', None), ('specs', []), ('refreshedAt', None)):
+                    value = db.get(key)
+                    if value is not None:
+                        db.set(key + ':' + legacy['id'], value)
+                    db.set(key, empty)
+            db.set('accounts', rows)
+            db.set('account', None)
+        active = db.get('activeAccount')
+        if (not isinstance(active, str) or active not in rows) and rows:
+            active = next(iter(rows))
+            db.set('activeAccount', active)
+        elif not rows and active is None:
+            db.set('activeAccount', '')
+        return rows
 
 
 def project(row, keys):
@@ -51,15 +99,19 @@ def capabilities(cloud):
 
 def snapshot(cloud):
     db = cloud.db
-    account = db.get('account')
+    accounts = account_rows(db)
+    account = active_account(db)
     rows = resources(db, account) if account and account['scope'] == 'full' else {}
     runtime_keys = ('runtimeId spec version status createdAt deadline releasePolicy releaseStatus releasedAt '
                     'verifiedAt releaseJob createJob')
     session_keys = 'sessionId runtimeId kernelId status verifiedAt'
-    job_keys = 'jobId action status message createdAt updatedAt runtimeId sessionId promptId artifacts automatic deadline'
-    result = dict(device=DEVICE, capabilities=capabilities(cloud), serverTime=now(), refreshedAt=db.get('refreshedAt'),
+    job_keys = 'jobId action status message createdAt updatedAt runtimeId sessionId artifacts automatic deadline'
+    result = dict(device=DEVICE, capabilities=capabilities(cloud), serverTime=now(),
+                  refreshedAt=account_data(db, account, 'refreshedAt'),
                   account=project(account, 'id scope') if account else None,
-                  subscription=db.get('subscription'), specs=db.get('specs', []),
+                  accounts=[project(row, 'id scope') for row in accounts.values()],
+                  subscription=account_data(db, account, 'subscription'),
+                  specs=account_data(db, account, 'specs', []),
                   runtimes=[dict(project(r, runtime_keys), owned=owned(r)) for r in rows.values()],
                   sessions=[project(s, session_keys) for s in sessions(db, account).values()],
                   desktop=cloud.desktop.status(), jobs=[])
@@ -83,7 +135,7 @@ def snapshot(cloud):
 def validate(action, params):
     check(isinstance(action, str) and action in ACTIONS and isinstance(params, dict)
           and set(params) == set(ACTIONS[action][1]), '动作或参数不符；不接受凭据、地址、额外字段或 CU 硬上限')
-    for name in ('jobId', 'runtimeId', 'sessionId'):
+    for name in ('jobId', 'runtimeId', 'sessionId', 'accountId'):
         if name in params:
             identifier(params[name])
     if action == 'colabAuthorize':
@@ -120,24 +172,30 @@ def _target(db, account, action, params):
 
 
 def plan(cloud, action, p):
-    db, account = cloud.db, cloud.db.get('account')
+    db = cloud.db
+    accounts = account_rows(db)
+    account = active_account(db)
     related, session, rid = _target(db, account, action, p)
     owner = account['id'] if account else ''
-    remote = (action.startswith('colab') and action != 'colabSetup') or bool(rid and rid != 'local')
+    remote = (action.startswith('colab') and action not in ('colabSetup', 'colabSelectAccount')) or bool(rid and rid != 'local')
     if related:
         remote = related['remote']
     active = db.jobs(active=True)
     caps = capabilities(cloud)
-    if action == 'colabSetup':
+    if action == 'colabSelectAccount':
+        check(p['accountId'] in accounts, '要切换的 Colab 账号不存在，请刷新', 'NOT_FOUND')
+        check(not any(j['action'] == 'colabSetup' for j in active), '桌面配置向导进行中，请稍候', 'BUSY')
+    elif action == 'colabSetup':
         cloud.desktop.precheck(cloud, active, caps)
     elif action != 'cloudCancel':
         check(not any(j['action'] == 'colabSetup' for j in active), '桌面配置向导进行中，请稍候', 'BUSY')
-    if action != 'cloudCancel':
+    if action not in ('cloudCancel', 'colabSelectAccount'):
         check(len(active) < 6, '已有多个活动作业，请稍候', 'BUSY')
         for job in active:
             if remote and job['remote']:
-                check(action not in AUTH + ('colabRefresh',) and job['action'] not in AUTH + ('colabRefresh',),
-                      '账号有活动作业，请稍后操作', 'BUSY')
+                if job.get('owner') == owner or action in AUTH + ('colabRefresh',) or job['action'] in AUTH + ('colabRefresh',):
+                    check(action not in AUTH + ('colabRefresh',) and job['action'] not in AUTH + ('colabRefresh',),
+                          '该账号有活动作业，请稍后操作', 'BUSY')
             if rid and rid != 'local':
                 check(job.get('runtimeId') != rid, '该实例正在执行其他作业', 'BUSY')
             if session or related:
@@ -147,9 +205,17 @@ def plan(cloud, action, p):
         check(account, '请先在目标设备授权 Colab', 'REAUTHORIZE')
         check(account['scope'] == 'full' or action in ('colabRefresh', 'colabRevoke'),
               '需要重新授予完整 Colab 范围', 'SCOPE')
+    if action == 'colabRevoke' and account:
+        check(not any(j.get('owner') == owner for j in active), '当前账号仍有进行中的作业，请稍后撤销', 'BUSY')
+        check(not any(j.get('owner') == owner for j in db.unresolved()), '当前账号存在待核实作业，请先核实再撤销', 'UNVERIFIED')
     row = resources(db, account).get(rid) if remote else None
-    title = f'{DEVICE} · {ACTIONS[action][0]} · ' + (f'账号 {owner or "待选择"}' if remote else ('插件本机' if action == 'colabSetup' else '自管本机'))
-    data = dict(remote=remote, owner=owner if remote else '')
+    if action == 'colabSelectAccount':
+        title = f'{DEVICE} · {ACTIONS[action][0]} · 插件本机'
+    elif action == 'colabAuthorize':
+        title = f'{DEVICE} · {ACTIONS[action][0]} · 账号 ' + (owner[:12] if owner else '待选择')
+    else:
+        title = f'{DEVICE} · {ACTIONS[action][0]} · ' + (f'账号 {owner or "待选择"}' if remote else ('插件本机' if action == 'colabSetup' else '自管本机'))
+    data = dict(remote=remote, owner=owner if remote and action not in ('colabAuthorize', 'colabRevoke') else '')
     if rid:
         data.update(runtimeId=rid)
     if related:
@@ -164,20 +230,28 @@ def plan(cloud, action, p):
                   '仅把 client_secret 写入目标系统安全库，插件私有状态只保存非敏感的 client_id；'
                   '不授权 Google 账号、不联网查询、不申请任何 Colab 实例。')
         data['desktopManaged'] = cloud.desktop.managed
+    elif action == 'colabSelectAccount':
+        target = accounts[p['accountId']]
+        data.update(accountId=target['id'], scope=target['scope'])
+        detail = (f"切换当前操作账号为 {target['id'][:12]}（{'完整授权' if target['scope'] == 'full' else '只读授权'}）。"
+                  '其他已授权账号及其资源保持独立，不合并、不改投；已有作业仍按原账号记录。')
     elif action == 'colabAuthorize':
         check(caps['oauth'], '请在目标设备配置桌面客户端、安全存储及可选依赖', 'DESKTOP')
-        check(not account or account['scope'] != 'full' or p['scope'] == 'full', '降级前请先撤销原授权', 'SCOPE')
         detail = ('只读：仅订阅和规格。' if p['scope'] == 'readonly' else '完整：可列出、连接、创建及释放资源。')
-        detail += '在目标设备打开系统浏览器，核对 Google 身份，离线授权保存到系统安全库。'
+        detail += ('在目标设备打开系统浏览器，选择要授权的 Google 账号；该账号会新增或更新并设为当前账号，'
+                   '其他已授权账号保留。同一账号不能从完整降为只读，需先撤销原授权。')
     elif action == 'colabRevoke':
         live = [k for k, v in resources(db, account).items() if v.get('createJob') and not v.get('releasedAt')]
-        detail = '撤销 Google 授权并移除本地刷新凭据；不会释放实例，自动回收将暂停。请先处理：' + (', '.join(live) or '无自建实例')
+        data['accountId'] = owner
+        detail = ('撤销当前账号的 Google 授权并移除本地刷新凭据；其他已授权账号保留；不会释放该账号的实例，'
+                  '自动回收将暂停。请先处理：' + (', '.join(live) or '无自建实例'))
     elif action == 'colabRefresh':
         detail = '查询订阅、规格资格' + ('和实际实例列表。' if account['scope'] == 'full' else '。只读不列实例。')
     elif action == 'colabCreate':
         check(caps['jupyter'], '请先安装 Jupyter 通道依赖再创建实例', 'DEPENDENCY')
-        check(not any(j['action'] == 'colabCreate' for j in active), '已有实例申请进行中，请等待回执', 'BUSY')
-        check(any(item['eligible'] and item['key'] == p['spec'] for item in db.get('specs', [])),
+        check(not any(j['action'] == 'colabCreate' and j.get('owner') == owner for j in active),
+              '当前账号已有实例申请进行中，请等待回执', 'BUSY')
+        check(any(item['eligible'] and item['key'] == p['spec'] for item in account_data(db, account, 'specs', [])),
               '请先刷新并选择有资格的规格；资格不保证库存', 'INELIGIBLE')
         check(not any(j['owner'] == owner and j['action'] == 'colabCreate' for j in db.unresolved()),
               '存在结果未知的原申请，请先对账，避免重复扣费', 'UNVERIFIED')
@@ -221,8 +295,10 @@ def plan(cloud, action, p):
             if row and row.get('releasePolicy') == 'whenIdle':
                 detail += '已授权在执行结束、断开或超时且确认空闲后自动释放。'
     binding = [title, detail, data, account if remote else None, row, session, related,
-               cloud.oauth.client if remote else '', db.get('refreshedAt') if remote else None,
-               cloud.desktop.managed if action == 'colabSetup' else None]
+               cloud.oauth.client if remote else '', account_data(db, account, 'refreshedAt') if remote else None,
+               cloud.desktop.managed if action == 'colabSetup' else None,
+               sorted((aid, value.get('scope'), value.get('client')) for aid, value in accounts.items())
+               if action in ('colabAuthorize', 'colabSelectAccount', 'colabRevoke') else None]
     return title + '\n' + detail, digest(binding), data
 
 

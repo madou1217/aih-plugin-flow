@@ -26,6 +26,7 @@ class Cloud:
 
     def __init__(self, state_dir: str):
         self.db = Journal(state_dir)
+        contract.migrate_accounts(self.db)
         self.managed_desktop = desktop_setup.bootstrap(self.db)
         self.oauth = OAuth(self.db.namespace)
         self.local = Local()
@@ -45,6 +46,9 @@ class Cloud:
                     self.db.close()
                 raise
 
+    def accounts(self) -> dict:
+        return contract.account_rows(self.db)
+
     def configure_desktop(self, client_id: str) -> None:
         with self.db.mutex:
             self._open()
@@ -52,8 +56,9 @@ class Cloud:
             oauth = OAuth(self.db.namespace)
             check(oauth.desktop and oauth.configured and oauth.client == client_id,
                   '目标设备桌面配置与客户端不匹配', 'DESKTOP')
-            account = self.db.get('account')
-            check(not account or account['client'] == digest(client_id), '请先撤销原客户端授权', 'IDENTITY')
+            rows = self.accounts()
+            check(not any(row.get('client') != digest(client_id) for row in rows.values()),
+                  '已有授权账号使用其他客户端，请先撤销全部授权再更换客户端', 'IDENTITY')
             self.oauth = oauth
             self._secret = secrets.token_bytes(32)
 
@@ -151,7 +156,10 @@ class Cloud:
 
     def _admit(self, action, params, data):
         db = self.db
-        account = db.get('account')
+        owner = data.get('owner') or ''
+        account = contract.account_rows(db).get(owner) if owner else None
+        if account is None:
+            account = contract.active_account(db)
         if action == 'cloudReconcile':
             return db.patch(params['jobId'], status='queued', message='正在核实原作业，不重发')
         row = resources.resources(db, account).get(data.get('runtimeId'))
@@ -209,15 +217,26 @@ class Cloud:
     def _dispatch(self, task, params):
         job = task.job
         action = job['action']
-        account = self.db.get('account')
-        if job['owner']:
-            check(account and account['id'] == job['owner'], '原账户授权不可用，未切换目标', 'IDENTITY')
+        owner = job.get('owner') or ''
+        account = contract.account_rows(self.db).get(owner) if owner else None
+        if action == 'colabRevoke' and not owner:
+            account = contract.account_rows(self.db).get(job.get('accountId') or '')
+        if owner:
+            check(account and account['id'] == owner, '原账户授权不可用，未切换目标', 'IDENTITY')
+        if action == 'colabSelectAccount':
+            target = params.get('accountId')
+            with self.db.transaction():
+                rows = contract.account_rows(self.db)
+                check(target in rows, '要切换的 Colab 账号不存在，请刷新', 'NOT_FOUND')
+                self.db.set('activeAccount', target)
+            return 'succeeded', '已切换当前 Colab 账号'
         if action == 'colabSetup':
             return self.desktop.configure(task)
         if action in contract.AUTH:
             return self._authorize(task, account, params)
         if action.startswith('jupyter'):
             return resources.notebook(task, self.oauth, account, params)
+        check(account, '请先在目标设备授权 Colab', 'REAUTHORIZE')
         handler = {'colabRefresh': resources.refresh, 'colabCreate': resources.create,
                    'colabRelease': resources.release}[action]
         return handler(task, Colab(self.oauth, account))
@@ -226,34 +245,55 @@ class Cloud:
         if task.job['action'] == 'colabAuthorize':
             def cancelled():
                 return self._stop.is_set() or task.cancelled()
-            new = self.oauth.authorize(params['scope'], account, cancelled)
-        else:
-            task.dispatch()
-            self.oauth.revoke(account)
-            new = None
+            rows = contract.account_rows(self.db)
+            new = self.oauth.authorize(params['scope'], rows, cancelled)
+            with self.db.transaction():
+                current = contract.account_rows(self.db)
+                previous = current.get(new['id'])
+                current[new['id']] = new
+                self.db.set('accounts', current)
+                self.db.set('activeAccount', new['id'])
+                self.db.set('subscription:' + new['id'], None)
+                self.db.set('specs:' + new['id'], [])
+                self.db.set('refreshedAt:' + new['id'], None)
+            if previous and previous.get('grant') != new['grant']:
+                try:
+                    self.oauth.discard(previous)
+                except CloudError:
+                    return 'succeeded', '新授权生效并已设为当前账号；原系统凭据清理未核实，请手动检查'
+            return 'succeeded', '已授权并设为当前 Colab 账号，请同步订阅及资源'
+        check(account, '请先选择要撤销的 Colab 账号', 'REAUTHORIZE')
+        rows = contract.account_rows(self.db)
+        check(rows.get(account['id']), '原账号授权不可用', 'IDENTITY')
+        task.dispatch()
+        self.oauth.revoke(account)
         with self.db.transaction():
-            self.db.set('account', new)
-            self.db.set('specs', [])
-            self.db.set('subscription', None)
-            self.db.set('refreshedAt', None)
-            if not new:
-                self.outputs.clear()
-        if new and account:
-            try:
-                self.oauth.discard(account)
-            except CloudError:
-                return 'succeeded', '新授权生效；原系统凭据清理未核实，请手动检查'
-        return 'succeeded', '已绑定授权，请刷新订阅及资源' if new else '已撤销授权，未释放实例'
+            current = contract.account_rows(self.db)
+            current.pop(account['id'], None)
+            active = self.db.get('activeAccount')
+            if active == account['id'] or active not in current:
+                active = next(iter(current), '')
+            self.db.set('accounts', current)
+            self.db.set('activeAccount', active)
+            self.db.set('subscription:' + account['id'], None)
+            self.db.set('specs:' + account['id'], [])
+            self.db.set('refreshedAt:' + account['id'], None)
+        self.outputs.clear()
+        if current:
+            return 'succeeded', '已撤销当前账号授权，未释放其实例；其他已授权账号保留'
+        return 'succeeded', '已撤销授权，未释放实例'
 
     def _settle(self, job):
         action, status = job['action'], job['status']
-        db, account = self.db, self.db.get('account')
+        db = self.db
+        owner = job.get('owner') or ''
+        account = contract.account_rows(db).get(owner) if owner else None
         if action.startswith('jupyter') and status == 'unknown' and job.get('sessionId'):
             session = db.get('sessions', {}).get(job['sessionId'])
             if session:
                 session['status'] = 'unverified'
                 resources.update(db, 'sessions', session['sessionId'], session)
-        if not job['owner'] or not account or account['id'] != job['owner']:
+        if not owner or not account or account['id'] != owner:
             return
         row = resources.resources(db, account).get(job.get('runtimeId'))
         if not row or not row.get('createJob') or row.get('releasedAt'):
@@ -273,14 +313,16 @@ class Cloud:
         resources.save_runtime(db, account, row)
 
     def _recover(self):
-        account = self.db.get('account')
+        accounts = contract.account_rows(self.db)
         for job in self.db.interrupted:
             if not job.get('submitted'):
                 with self.db.transaction():
                     self._settle(self.db.job(job['jobId']))
                 continue
-            if job['action'] not in contract.RECONCILABLE or (job['owner'] and (
-                    not account or account['scope'] != 'full' or job['owner'] != account['id'])):
+            owner = job.get('owner') or ''
+            account = accounts.get(owner) if owner else None
+            if job['action'] not in contract.RECONCILABLE or (owner and (
+                    not account or account['scope'] != 'full')):
                 continue
             with self.db.transaction():
                 self.db.patch(job['jobId'], status='queued', message='正在恢复原作业，不重新派发')
@@ -295,31 +337,33 @@ class Cloud:
             with self.db.mutex:
                 if self._stop.is_set():
                     break
-                account = self.db.get('account')
-                if not account or account['scope'] != 'full':
-                    continue
-                for row in resources.resources(self.db, account).values():
-                    if row.get('releasedAt') or not resources.owned(row):
+                for account in contract.account_rows(self.db).values():
+                    if account['scope'] != 'full':
                         continue
-                    expired = row['deadline'] <= now()
-                    if expired and row['status'] != 'expired':
-                        with self.db.transaction():
-                            row['status'] = 'expired'
-                            resources.save_runtime(self.db, account, row)
-                    if row['releaseStatus'] == 'armed' and (expired or row.get('cleanup')):
-                        self._auto_release(account, row)
+                    for row in list(resources.resources(self.db, account).values()):
+                        if row.get('releasedAt') or not resources.owned(row):
+                            continue
+                        expired = row['deadline'] <= now()
+                        if expired and row['status'] != 'expired':
+                            with self.db.transaction():
+                                row['status'] = 'expired'
+                                resources.save_runtime(self.db, account, row)
+                        if row['releaseStatus'] == 'armed' and (expired or row.get('cleanup')):
+                            self._auto_release(account, row)
 
     def retire_summary(self) -> str:
         """Plain-text obligations the user must see before stopping this instance."""
         with self.db.mutex:
-            account = self.db.get('account')
+            accounts = contract.account_rows(self.db)
             active = self.db.jobs(active=True)
             unresolved = self.db.unresolved()
-            rows = list(resources.resources(self.db, account).values()) if account else []
+            rows = []
+            for account in accounts.values():
+                rows.extend(resources.resources(self.db, account).values())
             owned_live = [row['runtimeId'] for row in rows
                           if row.get('createJob') and not row.get('releasedAt') and not row.get('lost')]
             borrowed = [row['runtimeId'] for row in rows if row.get('releaseStatus') == 'borrowed']
-            kernels = list(resources.sessions(self.db, account).values())
+            kernels = list(self.db.get('sessions', {}).values())
         lines = []
         if active:
             lines.append('云端活动作业 ' + str(len(active)) + ' 项：' + '、'.join(
@@ -334,7 +378,7 @@ class Cloud:
         if kernels:
             lines.append('已连接内核会话 ' + str(len(kernels)) + ' 个：' + '、'.join(
                 s['sessionId'] for s in kernels[:8]))
-        if account or active or unresolved or owned_live or borrowed or kernels:
+        if accounts or active or unresolved or owned_live or borrowed or kernels:
             lines.append('停用或退役不会释放云端实例，自动回收将暂停，也不会撤销已授权账号；'
                          '请先在插件内断开会话、释放自建实例并核实待处理作业。')
         text = '\n'.join(lines)
@@ -343,8 +387,8 @@ class Cloud:
     def _auto_release(self, account, row):
         rid = row['runtimeId']
         active = self.db.jobs(active=True)
-        if len(active) >= 6 or any(j.get('runtimeId') == rid or j['action'] in contract.AUTH + ('colabRefresh',)
-                                   for j in active):
+        if len(active) >= 6 or any(j.get('runtimeId') == rid or (
+                j.get('owner') == account['id'] and j['action'] in contract.AUTH + ('colabRefresh',)) for j in active):
             return
         if any(j.get('runtimeId') == rid and j['owner'] == account['id'] for j in self.db.unresolved()):
             if row['status'] not in ('unverified', 'expired'):

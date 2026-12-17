@@ -27,29 +27,48 @@ const machineHint = (row: Machine, expired: boolean) => {
 
 export function Account({ panel }: { panel: Panel }) {
   const { data, run } = panel;
-  const { account, subscription, capabilities, desktop } = data;
+  const { account, accounts, subscription, capabilities, desktop } = data;
   const complete = account?.scope === 'full';
   const granting = data.jobs.some(j => j.action === 'colabAuthorize' && active(j));
   const settingUp = data.jobs.some(j => j.action === 'colabSetup' && active(j));
+  const switching = data.jobs.some(j => j.action === 'colabSelectAccount' && active(j));
   const oauthReady = capabilities.oauth;
   const missing = capabilities.missing;
   return <section class="sheet">
     <div class="row wrap">
       <h2><Icon name="cloud" size={21} />Google Colab</h2>
-      <span class={`tag ${account ? 'succeeded' : ''}`}>{account ? complete ? '实例管理授权' : '只读授权' : '未连接账号'}</span>
+      <span class={`tag ${account ? 'succeeded' : ''}`}>{account ? `${accounts.length} 个授权账号 · ${complete ? '当前完整授权' : '当前只读授权'}` : '未连接账号'}</span>
     </div>
     <div class="cloud-metrics">
       <div><small>Colab 订阅</small><strong>{subscription ? tiers[subscription.tier] || subscription.tier : '待查询'}</strong></div>
       <div><small>可用规格</small><strong>{account && data.refreshedAt ? `${data.specs.filter(i => i.eligible).length} / ${data.specs.length}` : '—'}</strong></div>
       <div><small>CU 余额 / 费率</small><strong>{subscription?.cuBalance ?? '未知'} / {subscription?.cuRate ?? '未知'}</strong></div>
     </div>
-    {account ? <div class="row wrap"><code title={account.id}>账号 · {account.id.slice(0, 12)}</code>
-      <small>云端清单 · {dateLabel(data.refreshedAt)}</small></div> :
-      <p>先配置桌面 OAuth 客户端并授权目标设备上的 Google 账号：只读可查询订阅与规格，连接、创建和释放实例需要完整 Colab 权限。</p>}
+    {accounts.length > 0 && <div class="cloud-accounts stack" role="list" aria-label="已授权 Colab 账号">
+      {accounts.map(item => {
+        const current = account?.id === item.id;
+        return <div class="row wrap" role="listitem" key={item.id}>
+          <div class="inline wrap"><code title={item.id}>{item.id.slice(0, 12)}</code>
+            <span class={`tag ${item.scope === 'full' ? 'succeeded' : ''}`}>{item.scope === 'full' ? '完整授权' : '只读授权'}</span>
+            {current && <span class="tag running">当前账号</span>}</div>
+          {!current && <button class="btn quiet" disabled={switching} onClick={() => run('colabSelectAccount', { accountId: item.id })}>
+            {switching ? '切换中…' : '切换到此账号'}</button>}
+        </div>;
+      })}
+    </div>}
+    {account ? <small>当前账号云端清单 · {dateLabel(data.refreshedAt)}</small> :
+      <p>先配置桌面 OAuth 客户端并授权目标设备上的 Google 账号：只读可查询订阅与规格，连接、创建和释放实例需要完整 Colab 权限。可授权多个 Google 账号并随时切换当前账号。</p>}
     {desktop.managed && !desktop.configured && <p class="hint" role="status">桌面客户端由目标环境变量管理；请核对 FLOW_COLAB_CLIENT_ID、系统安全库密钥与 Python 依赖后重新启用插件，插件内向导不会覆盖。</p>}
     {!desktop.managed && !desktop.configured && <div class="cloud-setup stack">
       <strong>1 · 配置 Google 桌面 OAuth 客户端</strong>
-      <p class="hint">在 Google Cloud 项目启用 Colab API，创建类型为「桌面应用」的 OAuth 客户端并下载 JSON。点击后在目标设备打开 180 秒本机配置页导入；无需把文件内容粘贴到此处。</p>
+      <p class="hint">Google Colab API 需要由你提供启用 Colab API 的桌面应用 OAuth 客户端。一个客户端可授权多个 Google 账号；无需安装 gcloud，gcloud 登录不能代替此步骤。</p>
+      <ol class="cloud-guide">
+        <li>打开 <code>https://console.cloud.google.com/</code>，新建或选择项目。</li>
+        <li>进入「API 和服务 → 库」，搜索并启用 <strong>Colab API</strong>。</li>
+        <li>配置「OAuth 同意屏幕」；自用时可把自己和其他要使用的账号加入测试用户。</li>
+        <li>打开「凭据 → 创建凭据 → OAuth 客户端 ID」，应用类型选择「桌面应用」，创建后下载 JSON。</li>
+      </ol>
+      <p class="hint">点击下方按钮会在目标设备打开 180 秒本机配置页，请选择该 JSON 导入；无需把文件内容粘贴到此处。</p>
       <div><button class="btn" disabled={desktop.pending || settingUp || missing.length > 0}
         onClick={() => run('colabSetup')}><Icon name="sliders" />{desktop.pending || settingUp ? '等待本机导入客户端 JSON…' : '在目标设备配置'}</button></div>
     </div>}
@@ -58,13 +77,15 @@ export function Account({ panel }: { panel: Panel }) {
       {!account && <button class="btn primary" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'readonly' })}>
         <Icon name="link" />只读连接</button>}
       {account && <button class="btn primary" disabled={!oauthReady} onClick={() => run('colabRefresh')}><Icon name="refresh" />同步 Colab</button>}
+      {account && <button class="btn" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'readonly' })}>
+        <Icon name="link" />添加只读账号</button>}
       <button class="btn" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'full' })}>
-        <Icon name="desktop" />{complete ? '重新授权' : '授权管理实例'}</button>
-      {account && <button class="btn quiet danger" onClick={() => run('colabRevoke')}>撤销授权</button>}
+        <Icon name="desktop" />{!account ? '授权管理实例' : complete ? '添加/重新授权管理账号' : '升级或添加管理账号'}</button>
+      {account && <button class="btn quiet danger" disabled={switching} onClick={() => run('colabRevoke')}>撤销当前账号授权</button>}
     </div>
     {missing.length > 0 && <p class="hint">目标 Python 环境缺少 {missing.join('、')}；请安装 backend/adapters/requirements.txt 后重新启用插件。</p>}
-    {missing.length === 0 && !oauthReady && !desktop.configured && <p class="hint">尚未配置桌面 OAuth 客户端，授权按钮暂不可用。授权只使用你自己的客户端，不读取 Gemini 登录态或其他账号凭据。</p>}
-    <p class="hint">{granting ? '请在目标设备的系统浏览器完成授权。' : account ? '撤销不会释放已分配的实例。切换账号前，请先核实并处理原账号的资源。' : '订阅名称不能代替 Colab 授权，也不能用来推算 CU 余额。'}</p>
+    {missing.length === 0 && !oauthReady && !desktop.configured && <p class="hint">尚未配置桌面 OAuth 客户端，授权按钮暂不可用。授权只使用你自己的客户端，不读取 Gemini 登录态、AIH 账号或其他浏览器登录凭据。</p>}
+    <p class="hint">{granting ? '请在目标设备的系统浏览器中选择要授权的 Google 账号并完成授权。' : accounts.length > 1 ? '切换只改变当前操作与展示的账号，其他账号的授权、资源和作业记录保持独立；撤销只影响当前账号。' : account ? '撤销不会释放已分配的实例。当前账号的资源与作业独立记录。' : '订阅名称不能代替 Colab 授权，也不能用来推算 CU 余额。'}</p>
   </section>;
 }
 

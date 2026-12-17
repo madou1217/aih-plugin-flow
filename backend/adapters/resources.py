@@ -43,9 +43,9 @@ def refresh(task, client):
     check(len(specs) <= 256 and (actual is None or len(actual) <= 128), '资源清单过大', 'PROTOCOL')
     task.check_open()
     with db.transaction():
-        db.set('subscription', sub)
-        db.set('specs', specs)
-        db.set('refreshedAt', now())
+        db.set('subscription:' + account['id'], sub)
+        db.set('specs:' + account['id'], specs)
+        db.set('refreshedAt:' + account['id'], now())
         if actual is not None:
             previous = resources(db, account)
             rows = {}

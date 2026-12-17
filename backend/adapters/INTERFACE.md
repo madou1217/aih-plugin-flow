@@ -18,8 +18,9 @@ revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(erro
 | --- | --- | --- |
 | `cloudStatus` | `{}` | 唯一 read；本地快照，不联网、不读取系统凭据 |
 | `colabSetup` | `{}` | 目标设备 127.0.0.1 短时配置向导（180 秒、一次性 state/nonce），由用户选择 Google 桌面应用 OAuth 客户端 JSON；只保存 client_id 与系统安全库中的 client_secret，不授权、不联网、不申请实例 |
-| `colabAuthorize` | `{scope: 'readonly' 或 'full'}` | 目标设备系统浏览器 PKCE；更换账号须先撤销 |
-| `colabRevoke` | `{}` | 撤销当前授权，不等于释放实例 |
+| `colabAuthorize` | `{scope: 'readonly' 或 'full'}` | 目标设备系统浏览器 PKCE；新增账号或更新同账号并设为当前账号，其他账号保留；同账号不能从完整降为只读 |
+| `colabSelectAccount` | `{accountId: string}` | 切换当前操作账号；不合并或改投其他账号的实例与作业 |
+| `colabRevoke` | `{}` | 撤销**当前账号**授权（有活动或待核实作业时拒绝）；其他账号保留；不等于释放实例 |
 | `colabRefresh` | `{}` | 只读刷新订阅、规格；full 另刷新实例列表 |
 | `colabCreate` | `{spec: Spec, maxMinutes: 1..1440 的整数, releasePolicy: 'manual' 或 'whenIdle'}` | spec 取 eligible 的 specs[i].key；本地时限不是 CU 硬上限，资格不保证库存 |
 | `colabRelease` | `{runtimeId: string}` | 仅有本插件创建回执、身份一致且无占用的实例 |
@@ -42,11 +43,13 @@ type Job = {
   artifacts?: {name: string; size: number; sha256: string; path: string}[];
 };
 type Desktop = {configured: boolean; pending: boolean; message: string; managed: boolean};
+type Account = {id: string; scope: 'readonly' | 'full'};
 type CloudStatus = {
   device: string; serverTime: number; refreshedAt: number | null;
   capabilities: {oauth: boolean; jupyter: boolean; local: boolean; missing: string[]};
   desktop: Desktop;
-  account: null | {id: string; scope: 'readonly' | 'full'};
+  account: Account | null;
+  accounts: Account[];
   subscription: null | {tier: string; cuBalance: null; cuRate: null};
   specs: {key: Spec; eligible: boolean}[];
   runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
@@ -67,6 +70,15 @@ type CloudStatus = {
 显示“未知”，**不能用订阅推算余额**。`artifacts[].path` 是相对插件私有 state_dir 的归档路径，
 不是下载 URL。UI 不处理凭据、连接地址、代理或 iframe 登录。云端不可用时仍可使用基础插件。
 可选依赖见 `requirements.txt`，由目标端安装。
+
+**多账号模型：** 一个桌面 OAuth 客户端可授权多个 Google 账号。`accounts` 保存全部授权账号，
+`activeAccount` 指定当前操作账号；`account` 为当前账号投影，`subscription`、`specs`、`refreshedAt`
+和 `runtimes` 按账号独立存储（`subscription:<id>`、`specs:<id>`、`refreshedAt:<id>`、
+`runtimes:<id>`），刷新令牌按账号保存在系统安全库
+`refresh:<namespace>:<accountId>:<grant>`。授权新账号（或同一账号重新授权）会设为当前账号，不影响
+其他账号；同一账号从 `full` 授权改为 `readonly` 会被拒绝，必须先撤销。`colabRevoke` 只撤销当前账号，
+若仍有活动或待核实作业会拒绝；其他账号保留。旧版单账号状态在启动时迁移为 `accounts` 和按账号刷新
+数据。
 
 桌面向导只使用 `desktop.py`：页面只绑定 `127.0.0.1` 随机端口，校验 Host、Origin、请求方法、
 Content-Type、Content-Length、一次性 state、页面 nonce 与 32 KiB 上限，响应统一 CSP

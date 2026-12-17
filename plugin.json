@@ -3,7 +3,7 @@
   "protocolVersion": 1,
   "kind": "capability",
   "pluginId": "aih.flow",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "engines": { "aih": ">=0.0.0" },
   "runtime": "process",
   "entry": "backend/main.py",

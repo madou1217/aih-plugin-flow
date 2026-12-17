@@ -140,12 +140,14 @@ class OAuth:
               '授权响应无效', 'REAUTHORIZE')
         return result, identity
 
-    def authorize(self, scope, previous, cancelled):
+    def authorize(self, scope, accounts, cancelled):
         check(self.configured and self.desktop, '请在目标设备配置桌面 OAuth 并授权', 'DESKTOP')
         client_secret = vault.secret('desktop:' + self.client)
         nonce, data = _grant(self.client, scope, cancelled)
         result, identity = self._exchange(client_secret, data, scope, nonce)
-        check(not previous or previous['id'] == identity, '账号不同，请先撤销旧账号再切换', 'IDENTITY')
+        existing = (accounts or {}).get(identity)
+        check(not (existing and existing.get('scope') == 'full' and scope == 'readonly'),
+              '该账号已有完整授权，降级前请先撤销原授权', 'SCOPE')
         check(result.get('refresh_token'), '缺少离线授权，请重新授权', 'REAUTHORIZE')
         account = dict(id=identity, scope=scope, client=digest(self.client),
                        grant=secrets.token_hex(12))
