@@ -1,0 +1,229 @@
+"""Jupyter REST sessions and parent-correlated kernel channels. Never replay code."""
+
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from . import vault
+from .transport import CloudError, HttpError, check, digest, http, identifier, receive
+
+
+def loopback(name):
+    port = os.environ.get(name, '')
+    if port.isascii() and port.isdigit() and len(port) <= 5 and 1024 <= int(port) <= 65535:
+        return 'http://127.0.0.1:' + str(int(port))
+    return ''
+
+
+class Local:
+    def __init__(self):
+        self.url = loopback('FLOW_JUPYTER_PORT')
+        self.anonymous = os.environ.get('FLOW_JUPYTER_ANONYMOUS') == '1'
+        self.identity = digest([self.url, self.anonymous])
+
+    @property
+    def headers(self):
+        check(self.url, '请在目标机配置自管 Jupyter 回环端口', 'LOCAL_REQUIRED')
+        if self.anonymous:
+            return {}
+        token = vault.secret('jupyter:' + self.url)
+        return {'Authorization': 'token ' + token}
+
+    def expiring(self):
+        return False
+
+
+class Jupyter:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def _api(self, path, method='GET', **kwargs):
+        with http() as session:
+            headers = self.connection.headers
+            if not headers and method != 'GET':
+                # Same-origin Tornado XSRF cookie for an explicitly anonymous local server.
+                receive(session, 'GET', self.connection.url + '/', binary=True)
+                check(session.cookies.get('_xsrf'), '自管 Jupyter 需要 XSRF 支持', 'XSRF')
+                headers = {'X-XSRFToken': session.cookies['_xsrf']}
+            return receive(session, method, self.connection.url + '/api/' + path,
+                           headers=headers, **kwargs)
+
+    def python(self):
+        specs = self._api('kernelspecs')['kernelspecs']
+        check(specs.get('python3', {}).get('spec', {}).get('language', '').lower() == 'python',
+              '目标缺少 python3 内核', 'KERNEL_REQUIRED')
+        return 'python3'
+
+    def new_session(self, job_id, resume=False):
+        path = 'flow-' + identifier(job_id) + '.ipynb'
+        if resume:
+            rows = [s for s in self._api('sessions') if s.get('path') == path]
+            check(len(rows) == 1, '未找到唯一的原会话，请人工核实', 'UNVERIFIED')
+            row = rows[0]
+        else:
+            kernel = self.python()
+            row = self._api('sessions', 'POST', json={
+                'path': path, 'name': path, 'type': 'notebook', 'kernel': {'name': kernel}})
+        check(row['path'] == path and row['kernel']['name'] == 'python3',
+              '新会话与请求不符，请人工核实', 'IDENTITY')
+        return dict(sessionId=identifier(row['id']), kernelId=identifier(row['kernel']['id']),
+                    status='connected', path=path, identity=self.connection.identity)
+
+    def verify(self, session, exclusive=False):
+        check(session['identity'] == self.connection.identity, '连接目标已变化', 'IDENTITY')
+        sid, kid = identifier(session['sessionId']), identifier(session['kernelId'])
+        row = self._api('sessions/' + sid)
+        check(row['id'] == sid and row['path'] == session['path'] and row['kernel']['id'] == kid
+              and row['kernel']['name'] == 'python3', '原会话已变更，请人工核实', 'IDENTITY')
+        kernel = self._api('kernels/' + kid)
+        check(kernel['id'] == kid and kernel['name'] == 'python3', '原内核已变化', 'IDENTITY')
+        if exclusive:
+            linked = [s['id'] for s in self._api('sessions') if s['kernel']['id'] == kid]
+            check(linked == [sid], '无法确认内核独占，操作已阻止', 'BUSY')
+        return kernel
+
+    def ready(self, session, task):
+        kernel = self.verify(session, exclusive=True)
+        check(kernel.get('connections') == 0, '该内核正在使用中', 'BUSY')
+        if kernel.get('execution_state') == 'starting':
+            # Jupyter Server completes kernel_info negotiation on the first channel.
+            # Do not send an empty execute_request or leave an idle socket running.
+            with self.channel(session, str(uuid4())):
+                for _ in range(20):
+                    task.check_open()
+                    kernel = self.verify(session, exclusive=True)
+                    if kernel.get('execution_state') != 'starting':
+                        break
+                    task.wait(0.5)
+        check(kernel.get('execution_state') == 'idle', '新内核未就绪，请对账', 'UNVERIFIED')
+
+    def disconnect(self, session):
+        try:
+            kernel = self.verify(session, exclusive=True)
+            check(kernel.get('connections') == 0 and kernel.get('execution_state') == 'idle',
+                  '内核还有连接或未空闲，不关闭会话', 'BUSY')
+            self._api('sessions/' + session['sessionId'], 'DELETE')
+        except HttpError as exc:
+            if exc.status != 404:
+                raise
+        check(not any(s['id'] == session['sessionId'] for s in self._api('sessions'))
+              and not any(k['id'] == session['kernelId'] for k in self._api('kernels')),
+              '会话或内核关闭待回查', 'UNVERIFIED')
+
+    def vacant(self):
+        # No reliable occupancy evidence means no automatic release.
+        for endpoint in ('sessions', 'kernels', 'terminals'):
+            check(self._api(endpoint) == [], '实例仍有占用或无法确认空闲，请人工核实', 'BUSY')
+
+    def interrupt(self, session):
+        kernel = self.verify(session, exclusive=True)
+        check(kernel.get('connections') == 1 and kernel['execution_state'] == 'busy',
+              '无法核实独占内核活动，未中断', 'BUSY')
+        self._api('kernels/' + session['kernelId'] + '/interrupt', 'POST')
+
+    def channel(self, session, channel_id):
+        from websockets.sync.client import connect
+        address = self.connection.url.replace('http', 'ws', 1)
+        address += '/api/kernels/' + identifier(session['kernelId']) + '/channels?session_id=' + channel_id
+        return connect(address, additional_headers=self.connection.headers, proxy=None,
+                       ping_interval=None, open_timeout=8, close_timeout=1, max_size=4 << 20,
+                       logger=logging.Logger('flow.kernel', level=logging.CRITICAL + 1))
+
+
+def _message(code, channel_id, message_id):
+    return json.dumps({
+        'header': {'msg_id': message_id, 'session': channel_id, 'username': 'flow',
+                   'msg_type': 'execute_request', 'version': '5.3',
+                   'date': datetime.now(timezone.utc).isoformat()},
+        'channel': 'shell', 'parent_header': {}, 'metadata': {}, 'buffers': [],
+        'content': {'code': code, 'silent': False, 'store_history': False,
+                    'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True}})
+
+
+def execute(task, session, connect, code):
+    """Reattach only to the original channel. Idle alone is not proof of success."""
+    from websockets.exceptions import WebSocketException
+    job = task.job
+    sent = job.get('submitted', False)
+    check(sent or code, '原任务未留下派发回执，拒绝重放', 'UNVERIFIED')
+    msg_id = job.get('msgId') or str(uuid4())
+    channel_id = job.get('channelId') or str(uuid4())
+    reply, idle = job.get('reply'), job.get('idle', False)
+    interrupted = job.get('interrupted', False)
+    cancel_deadline = None
+    for attempt in range(4):
+        if attempt:
+            task.wait(2 ** (attempt - 1))
+        try:
+            api = Jupyter(connect())
+            kernel = api.verify(session, exclusive=True)
+            if not sent:
+                check(kernel.get('connections') == 0 and kernel['execution_state'] == 'idle',
+                      '内核还未就绪或有其他连接，请稍后重试', 'BUSY')
+            elif kernel.get('connections', 0) > 0:
+                raise CloudError('BUSY', '原内核有其他连接，已暂停')
+            with api.channel(session, channel_id) as ws:
+                if not sent:
+                    kernel = api.verify(session, exclusive=True)
+                    check(kernel.get('connections') == 1 and kernel['execution_state'] == 'idle',
+                          '内核已被占用，不派发代码', 'BUSY')
+                    task.dispatch(msgId=msg_id, channelId=channel_id)
+                    sent = True
+                    ws.send(_message(code, channel_id, msg_id))
+                busy = False  # Never interrupt based on activity from a prior connection.
+                last_event = time.monotonic()
+                while not (reply and idle):
+                    task.check_open()
+                    if task.cancelled() or task.expired():
+                        cancel_deadline = cancel_deadline or time.monotonic() + 10
+                        if not interrupted and busy and not idle and not reply:
+                            task.patch(interrupted=True)
+                            interrupted = True
+                            api.interrupt(session)
+                        check(time.monotonic() < cancel_deadline, '中断结果待核实', 'UNVERIFIED')
+                    if api.connection.expiring():
+                        api = Jupyter(connect())
+                        check(not api.connection.expiring(), '无法刷新连接凭据', 'EXPIRED')
+                        api.verify(session)
+                    try:
+                        raw = ws.recv(timeout=0.5)
+                    except TimeoutError:
+                        if time.monotonic() - last_event > 30:
+                            current = api.verify(session)
+                            check(current['execution_state'] == 'busy' and not idle,
+                                  '连接恢复后缺少原执行回执，不重放代码', 'UNVERIFIED')
+                            task.patch(message='原内核仍在执行，等待匹配的回执')
+                            last_event = time.monotonic()
+                        continue
+                    if not isinstance(raw, str):
+                        continue  # Binary display payloads are not execution receipts.
+                    msg = json.loads(raw)
+                    if msg.get('parent_header', {}).get('msg_id') != msg_id:
+                        continue
+                    kind, content = msg['header']['msg_type'], msg['content']
+                    if kind == 'status' and msg['channel'] == 'iopub':
+                        state = content['execution_state']
+                        if state == 'busy':
+                            busy = True
+                            task.patch(message='已确认内核开始执行')
+                        elif state == 'idle':
+                            idle = True
+                            task.patch(idle=True)
+                    elif kind == 'execute_reply' and msg['channel'] == 'shell':
+                        reply = content['status']
+                        check(reply in ('ok', 'error', 'aborted', 'abort'), '内核回执无效', 'PROTOCOL')
+                        task.patch(reply=reply)
+                if reply == 'ok':
+                    return 'succeeded', '收到匹配的 execute_reply 和 idle，内核执行成功'
+                if interrupted:
+                    return 'cancelled', '本次内核执行已中断并回到空闲'
+                return 'failed', '内核返回执行错误，请在目标设备检查代码'
+        except (OSError, WebSocketException, CloudError) as exc:
+            if isinstance(exc, CloudError) and exc.code not in ('NETWORK', 'HTTP_401', 'EXPIRED'):
+                raise
+            if not sent or attempt == 3:
+                raise CloudError('NETWORK', '内核连接中断，未重发代码') from None
+            task.patch(message='连接中断，正在恢复原内核通道，不重发代码')
