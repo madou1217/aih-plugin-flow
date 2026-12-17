@@ -32,6 +32,11 @@ revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(erro
 
 ```ts
 type Spec = {variant: string; accelerator: string; shape: string};
+type SpecInfo = {
+  key: Spec; eligible: boolean;
+  memory?: {ramGb: number; deviceGb: number | null};
+  price?: {cuPerHour: number; estimated: boolean};
+};
 type Job = {
   jobId: string; action: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'unknown';
@@ -48,7 +53,7 @@ type CloudStatus = {
   account: Account | null;
   accounts: Account[];
   subscription: null | {cuBalance: number | null; cuRate: number | null; assignmentsCount?: number | null};
-  specs: {key: Spec; eligible: boolean}[];
+  specs: SpecInfo[];
   runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
     createdAt?: number; deadline?: number; verifiedAt?: number; releasedAt?: number;
     releasePolicy?: 'manual' | 'whenIdle'; createJob?: string; releaseJob?: string;
@@ -64,7 +69,8 @@ type CloudStatus = {
 不等于已释放，需对账或手动处理。自管 Jupyter 按钮看 `capabilities.local`。`job.output` 仅为当前
 进程最近 16 次有输出作业的脱敏纯文本节选（最多 2048 字符加省略号），不持久化；不得作为 HTML 渲染。
 `cloudReconcile` 沿用原 jobId。显示 `account.email`（若 OAuth 身份声明提供）或匿名 `account.id`，
-`cuBalance` / `cuRate` / `assignmentsCount` 来自后端 `/tun/m/ccu-info`，为 null 时显示“未知”，**不能用订阅推算余额**。`artifacts[].path` 是相对
+`cuBalance` / `cuRate` / `assignmentsCount` 来自后端 `/tun/m/ccu-info`，为 null 时显示“未知”，**不能用订阅推算余额**。
+`specs[].memory`（系统内存/GPU 显存）与 `specs[].price.cuPerHour`（CU/小时参考估算，`estimated: true`）来自插件内置的 Colab 常见配置与社区实测参考表，仅供选择规格时参考；Google 未公布固定的 Pro/Pro+ CU 费率表，实际消耗以 Colab 资源面板及运行中 `ccu-info` 的 `consumptionRateHourly` 为准。`artifacts[].path` 是相对
 插件私有 state_dir 的归档路径，不是下载 URL。UI 不处理凭据、连接地址、代理或 iframe 登录。
 云端不可用时仍可使用基础插件。可选依赖见 `requirements.txt`，由目标端安装。
 

@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { errorText } from '../api';
 
 export type Spec = { variant: string; accelerator: string; shape: string };
+export type SpecInfo = {
+  key: Spec; eligible: boolean;
+  memory?: { ramGb: number; deviceGb: number | null };
+  price?: { cuPerHour: number; estimated: boolean };
+};
 export type Machine = {
   runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
   releasePolicy?: 'manual' | 'whenIdle'; releaseStatus?: string; deadline?: number;
@@ -22,7 +27,7 @@ export type CloudStatus = {
   account: Account | null;
   accounts: Account[];
   subscription: null | { tier?: string | null; cuBalance: number | null; cuRate: number | null; assignmentsCount?: number | null };
-  specs: { key: Spec; eligible: boolean }[];
+  specs: SpecInfo[];
   runtimes: Machine[];
   sessions: Kernel[];
   jobs: Job[];

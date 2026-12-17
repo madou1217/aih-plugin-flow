@@ -32,6 +32,23 @@ GPU_ORDER = ('T4', 'L4', 'G4', 'A100', 'H100')
 TPU_ORDER = ('V5E1', 'V6E1')
 XSSI = ")]}'\n"
 
+# Reference hardware profiles and community-measured CU/hour estimates. Google does
+# not publish fixed Pro/Pro+ CU rates; actual burn rates vary by account/time and
+# are shown in Colab's resource panel / ccu-info while a runtime is active.
+SPEC_META = {
+    ('NONE', 'SHAPE_STANDARD'): dict(ramGb=12.7, deviceGb=None, cuPerHour=0.07),
+    ('NONE', 'SHAPE_HIGHMEM'): dict(ramGb=51.0, deviceGb=None, cuPerHour=0.24),
+    ('T4', 'SHAPE_STANDARD'): dict(ramGb=12.7, deviceGb=15.0, cuPerHour=1.19),
+    ('T4', 'SHAPE_HIGHMEM'): dict(ramGb=51.0, deviceGb=15.0, cuPerHour=1.41),
+    ('L4', 'SHAPE_STANDARD'): dict(ramGb=53.0, deviceGb=22.5, cuPerHour=1.71),
+    ('G4', 'SHAPE_STANDARD'): dict(ramGb=176.0, deviceGb=96.0, cuPerHour=8.90),
+    ('A100', 'SHAPE_STANDARD'): dict(ramGb=83.5, deviceGb=40.0, cuPerHour=5.37),
+    ('A100', 'SHAPE_HIGHMEM'): dict(ramGb=167.1, deviceGb=80.0, cuPerHour=7.52),
+    ('H100', 'SHAPE_STANDARD'): dict(ramGb=230.0, deviceGb=80.0, cuPerHour=18.05),
+    ('V5E1', 'SHAPE_STANDARD'): dict(ramGb=47.0, deviceGb=None, cuPerHour=3.14),
+    ('V6E1', 'SHAPE_STANDARD'): dict(ramGb=172.9, deviceGb=None, cuPerHour=3.71),
+}
+
 
 def uuid_to_web_safe_base64(value):
     text = str(value)
@@ -142,6 +159,15 @@ class Connection:
         return (self.expiry - datetime.now(timezone.utc)).total_seconds() <= seconds
 
 
+def _spec_entry(variant, accelerator, shape):
+    key = dict(variant=variant, accelerator=accelerator, shape=shape)
+    spec(key)
+    meta = SPEC_META[(accelerator, shape)]
+    return dict(key=key, eligible=True,
+                memory=dict(ramGb=meta['ramGb'], deviceGb=meta['deviceGb']),
+                price=dict(cuPerHour=meta['cuPerHour'], estimated=True))
+
+
 def specs_from_usage(usage):
     """Build the selectable catalog from /tun/m/ccu-info eligibility lists."""
     gpus = usage.get('gpus')
@@ -150,20 +176,16 @@ def specs_from_usage(usage):
         gpus = list(GPU_ORDER)
     if tpus is None:
         tpus = list(TPU_ORDER)
-    specs = [
-        dict(key=dict(variant='VARIANT_CPU', accelerator='NONE', shape='SHAPE_STANDARD'), eligible=True),
-        dict(key=dict(variant='VARIANT_CPU', accelerator='NONE', shape='SHAPE_HIGHMEM'), eligible=True),
-    ]
+    specs = [_spec_entry('VARIANT_CPU', 'NONE', 'SHAPE_STANDARD'),
+             _spec_entry('VARIANT_CPU', 'NONE', 'SHAPE_HIGHMEM')]
     for acc in GPU_ORDER:
         if acc in gpus:
-            specs.append(dict(key=dict(variant='VARIANT_GPU', accelerator=acc, shape='SHAPE_STANDARD'), eligible=True))
+            specs.append(_spec_entry('VARIANT_GPU', acc, 'SHAPE_STANDARD'))
             if acc in HIGH_MEM:
-                specs.append(dict(key=dict(variant='VARIANT_GPU', accelerator=acc, shape='SHAPE_HIGHMEM'), eligible=True))
+                specs.append(_spec_entry('VARIANT_GPU', acc, 'SHAPE_HIGHMEM'))
     for acc in TPU_ORDER:
         if acc in tpus:
-            specs.append(dict(key=dict(variant='VARIANT_TPU', accelerator=acc, shape='SHAPE_STANDARD'), eligible=True))
-    for item in specs:
-        spec(item['key'])
+            specs.append(_spec_entry('VARIANT_TPU', acc, 'SHAPE_STANDARD'))
     return specs
 
 

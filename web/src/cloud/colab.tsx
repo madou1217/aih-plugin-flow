@@ -1,10 +1,20 @@
 import { useState } from 'preact/hooks';
 import { Icon } from '../icons';
 import { Field } from '../ui';
-import { active, dateLabel, labels, specLabel, type Machine, type Panel, type Spec } from './controller';
+import { active, dateLabel, labels, specLabel, type Machine, type Panel, type Spec, type SpecInfo } from './controller';
 
 const fmt = (n?: number | null) => n == null ? '未知' : Number(n).toFixed(2);
 const signature = (s: Spec) => JSON.stringify([s.variant, s.accelerator, s.shape]);
+const specTitle = (s: Spec) => {
+  const accel = s.accelerator === 'NONE' ? 'CPU' : s.accelerator === 'V5E1' ? 'TPU v5e1' : s.accelerator === 'V6E1' ? 'TPU v6e1' : s.accelerator;
+  return s.shape === 'SHAPE_HIGHMEM' ? `${accel} · 高内存` : accel;
+};
+const memoryLabel = (item: SpecInfo) => {
+  if (!item.memory) return '';
+  const parts = [`${item.memory.ramGb} GB 内存`];
+  if (item.key.variant === 'VARIANT_GPU' && item.memory.deviceGb) parts.push(`${item.memory.deviceGb} GB 显存`);
+  return parts.join(' · ');
+};
 const tagTone = (status: string) => ['ready', 'available', 'connected', 'released'].includes(status) ? 'succeeded'
   : ['creating', 'pending', 'allocated', 'starting', 'releasing'].includes(status) ? 'running'
     : ['identityChanged', 'missing', 'failed'].includes(status) ? 'failed'
@@ -80,14 +90,18 @@ export function Offers({ panel }: { panel: Panel }) {
     && /^\d{1,4}$/.test(minutes) && +minutes > 0 && +minutes <= 1440;
   return <section class="sheet">
     <div class="row wrap"><h2><Icon name="plus" />申请新实例</h2><small>资格来自当前账号 Colab 订阅 · 不保证库存</small></div>
-    {data.specs.length ? <div class="cloud-offers">{data.specs.map(({ key, eligible }) => {
+    {data.specs.length ? <div class="cloud-offers">{data.specs.map(item => {
+      const { key, eligible } = item;
       const id = signature(key);
-      return <button class="choice" key={id} disabled={!eligible} aria-pressed={spec === id} onClick={() => { choose(id); agree(false); }}>
-        <div class="grow"><strong>{key.accelerator === 'NONE' ? 'CPU' : key.accelerator}</strong>
-          <small>{key.shape === 'SHAPE_HIGHMEM' ? '高内存' : '标准内存'} · {eligible ? '可申请' : '订阅无资格'}</small></div>
+      const mem = memoryLabel(item);
+      return <button class="choice cloud-offer" key={id} disabled={!eligible} aria-pressed={spec === id} onClick={() => { choose(id); agree(false); }}>
+        <div class="grow"><strong>{specTitle(key)}</strong>
+          <small>{mem}{mem ? ' · ' : ''}{eligible ? '可申请' : '订阅无资格'}</small>
+          {item.price && <small>参考约 {item.price.cuPerHour.toFixed(2)} CU/小时</small>}</div>
         {spec === id && <Icon name="check" />}
       </button>;
     })}</div> : <p class="hint">同步 Colab 后查看当前账号的订阅授予的 CPU、GPU 或 TPU 规格资格；优先复用已有实例。</p>}
+    {data.specs.length > 0 && <p class="hint">内存为 Colab 常见配置参考值；单价为社区实测参考 CU/小时估算，官方不公布固定费率，实际消耗以 Colab 资源面板和运行中账户速率为准。</p>}
     <div class="cloud-fields">
       <Field title="本地时限 · 1–1440 分钟"><input inputMode="numeric" value={minutes} onInput={e => { adjust(e.currentTarget.value); agree(false); }} /></Field>
       <Field title="回收策略"><select value={policy} onChange={e => { setPolicy(e.currentTarget.value); agree(false); }}>
@@ -98,13 +112,13 @@ export function Offers({ panel }: { panel: Panel }) {
       ? 'whenIdle：本次执行结束、取消、断开或到期后，尝试关闭独占空闲会话；仅当能核实无其他占用时才释放自建实例，离线或无法核实时需手动处理。'
       : 'manual：本地时限只停止派发，不会自动释放；实例可能继续计费，必须自行释放。'}</p>
     <label class="cloud-agree"><input type="checkbox" checked={agreed} disabled={!canCreate} onChange={e => agree(e.currentTarget.checked)} />
-      <span>接受按实际用量扣费。本地时限不是 CU 硬上限，余额与费率以「同步 Colab」结果为准；设备离线或实例占用可能导致继续计费。</span></label>
+      <span>接受按实际用量扣费。表中单价为参考估算、非官方固定费率；本地时限不是 CU 硬上限，余额与费率以「同步 Colab」结果为准；设备离线或实例占用可能导致继续计费。</span></label>
     <div class="row wrap"><button class="btn primary" disabled={!canCreate || !agreed} onClick={() => {
       if (!selected || !canCreate || !agreed) return;
       agree(false);
       void run('colabCreate', { spec: selected.key, maxMinutes: +minutes, releasePolicy: policy });
     }}><Icon name="plus" />预览申请</button>
-      <small>{!data.account ? '需先授权 Google 账号' : !data.capabilities.jupyter ? '需安装 Jupyter 依赖' : selected ? specLabel(selected.key) : '优先复用已有实例'}</small></div>
+      <small>{!data.account ? '需先授权 Google 账号' : !data.capabilities.jupyter ? '需安装 Jupyter 依赖' : selected ? `${specTitle(selected.key)} · ${memoryLabel(selected)}${selected.price ? ` · 参考约 ${selected.price.cuPerHour.toFixed(2)} CU/小时` : ''}` : '优先复用已有实例'}</small></div>
   </section>;
 }
 
