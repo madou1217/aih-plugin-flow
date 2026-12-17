@@ -1,0 +1,11 @@
+/.test-artifacts/
+/dist/
+/web/dist/
+/web/node_modules/
+__pycache__/
+*.py[cod]
+*.aih-plugin
+*.sqlite3*
+*.pem
+*.key
+.DS_Store

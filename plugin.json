@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 1,
+  "protocolVersion": 1,
+  "kind": "capability",
+  "pluginId": "aih.flow",
+  "version": "0.1.0",
+  "engines": { "aih": ">=0.0.0" },
+  "runtime": "process",
+  "entry": "backend/main.py",
+  "exec": { "argv": ["python3", "-I", "-B", "-u", "-X", "utf8", "backend/main.py"], "env": [] },
+  "targets": ["darwin-arm64", "darwin-x64"],
+  "stateSchemaVersion": 1,
+  "permissions": {
+    "network": [],
+    "filesystem": { "read": ["state"], "write": ["state"] },
+    "secrets": [],
+    "environment": []
+  },
+  "contributes": [
+    { "id": "aih.flow.ui", "capability": "ui", "version": 1 }
+  ]
+}
