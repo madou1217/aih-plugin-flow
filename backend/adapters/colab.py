@@ -1,4 +1,4 @@
-"""Colab v1beta. Distinguish offers, allocations and durable ownership evidence."""
+"""Colab v1beta resources and v1 long-running operations. Distinguish offers, allocations and durable ownership evidence."""
 
 import re
 from datetime import datetime, timezone
@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from .transport import HttpError, check, digest, http, identifier, receive
 
-BASE = 'https://colaboratory.googleapis.com/v1beta/'
+BASE = 'https://colaboratory.googleapis.com/'
 
 
 def spec(value):
@@ -29,7 +29,9 @@ def allocation(raw):
 
 
 def operation_name(value):
-    check(isinstance(value, str) and re.fullmatch(r'operations/[a-zA-Z0-9_-]{1,200}', value),
+    check(isinstance(value, str) and value.startswith('operations/') and len(value) <= 2048
+          and all(part not in ('.', '..') and re.fullmatch(r'[a-zA-Z0-9_.~-]{1,255}', part)
+                  for part in value.split('/')[1:]),
           '缺少可核实的操作标识', 'PROTOCOL')
     return value
 
@@ -69,7 +71,8 @@ class Colab:
             for attempt in range(2):
                 token = self.oauth.token(self.account, force=bool(attempt))
                 try:
-                    return receive(session, method, BASE + path,
+                    version = 'v1/' if path.startswith('operations/') else 'v1beta/'
+                    return receive(session, method, BASE + version + path,
                                    headers={'Authorization': 'Bearer ' + token}, **kwargs)
                 except HttpError as exc:
                     if method != 'GET' or attempt or exc.status != 401:
