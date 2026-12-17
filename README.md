@@ -1,6 +1,6 @@
-# Flow · 本机工作流
+# Flow · 本机工作流与 Colab 内核
 
-独立的 AIH `process` 插件 `aih.flow`，入口 `aih.flow.ui`（`ui@1`）。需要支持签名视图、私有 `stateDir` 和生命周期版本 1 的宿主。后端只用 Python 3.9+ 标准库。macOS 需要 `python3`，Windows 需要 `python.exe`；不自动安装依赖。实际可用语言见 `snapshot.languages`：Python、macOS `/bin/sh`、可发现的 `pwsh` 或 Windows PowerShell。**仅运行自己审阅过的脚本**：进程使用服务账户权限，私有工作目录、受限环境和签名不是操作系统沙箱。
+独立的 AIH `process` 插件 `aih.flow`，入口 `aih.flow.ui`（`ui@1`）。需要支持签名视图、私有 `stateDir` 和生命周期版本 1 的宿主。后端本体只用 Python 3.9+ 标准库；macOS 需要 `python3`，Windows 需要 `python.exe`；不自动安装依赖。当前版本优先提供 Colab 账号/实例/内核管理与本机代码片段；Docker、SSH、独立 ComfyUI 服务管理不在本版本范围内。实际可用语言见 `snapshot.languages`：Python、macOS `/bin/sh`、可发现的 `pwsh` 或 Windows PowerShell。**仅运行自己审阅过的脚本**：进程使用服务账户权限，私有工作目录、受限环境和签名不是操作系统沙箱。
 
 ## 构建
 
@@ -11,7 +11,18 @@ python3 build.py --target macos --output dist/macos
 python3 build.py --target windows --output dist/windows
 ```
 
-Windows 上可用 `python.exe` 调用构建脚本。省略参数时默认按构建机选择目标并写入 `dist/<target>`。输出目录只包含目标 `plugin.json`、五个 `backend/*.py` 模块及 `ui/aih.flow.ui/{main.js,main.css}`（来自 `web/dist/`，合计最多 4 MiB）。**输出是未签名的打包输入目录**，不是 `.aih-plugin`。在目标平台用 AIH CLI 对该目录打包、签名并安装，密钥和签名制品放在目录外。清单只申请实例 `state` 读写权限。
+Windows 上可用 `python.exe` 调用构建脚本。省略参数时默认按构建机选择目标并写入 `dist/<target>`。输出目录只包含目标 `plugin.json`、`backend/*.py`、`backend/adapters/*.py`、`backend/adapters/requirements.txt` 及 `ui/aih.flow.ui/{main.js,main.css}`（来自 `web/dist/`，合计最多 4 MiB）。**输出是未签名的打包输入目录**，不是 `.aih-plugin`。在目标平台用 AIH CLI 对该目录打包、签名并安装，密钥和签名制品放在目录外。
+
+清单申请实例 `state` 读写权限，并声明网络来源与三个非敏感环境变量 `FLOW_COLAB_CLIENT_ID`、`FLOW_COLAB_DESKTOP`、`FLOW_JUPYTER_PORT`。权限声明只用于安装核对，不是 OS 沙箱。完整 Colab/Jupyter 功能需要目标设备 Python 安装 `backend/adapters/requirements.txt`（`requests`、`google-auth[requests]`、`keyring`、`websockets`）；缺少可选依赖时基础工作台仍可打开，界面会提示缺少的项。
+
+## Colab 使用指南
+
+1. 在目标设备准备 Python 依赖（建议独立 venv，例如 `python -m venv <目录> && <venv>/bin/pip install -r backend/adapters/requirements.txt`，再把 venv 的 Python 放到插件进程的 PATH 前面）。插件不会静默安装依赖。
+2. 在 Google Cloud 项目启用 Colab API，创建类型为**桌面应用**的 OAuth 客户端并下载 JSON。打开 Flow 的 **Colab** 页，点击「在目标设备配置」，宿主显示确认摘要后确认。目标设备系统浏览器会打开仅绑定 `127.0.0.1` 的 180 秒配置页；选择下载的 JSON 并导入。插件只把 `client_secret` 写入系统安全库（服务 `aih-plugin-flow`，条目 `desktop:<clientId>`），私有状态仅保存非敏感 `client_id`，页面/宿主 iframe/日志不会收到密钥。也可在目标机环境显式设置 `FLOW_COLAB_DESKTOP=1` 和 `FLOW_COLAB_CLIENT_ID`；此时视为已管理环境，插件内向导拒绝覆盖。
+3. 点击「只读连接」或「授权管理实例」，在目标设备系统浏览器完成 Google PKCE 授权。只读授权只能查询订阅和规格；连接内核、创建与释放实例需要完整 Colab 范围。插件不使用 Gemini 登录态或浏览器 cookie，不读取其他账号凭据。
+4. 授权后点击「同步 Colab」查看订阅、规格资格和已有实例。申请新实例前核对账号、规格、最长分钟数与释放策略：`whenIdle` 表示本次执行结束、取消、断开或到期后尝试核实独占空闲会话并仅释放可证明无其他占用的自建实例；`manual` 必须手动释放。本地时限不是 CU 硬上限，资格不保证库存，CU 余额和费率未知时显示未知。插件不会伪造活动、绕过回收或静默申请收费资源。
+5. 在运行时区域连接内核（自管 Jupyter 需在目标环境配置 `FLOW_JUPYTER_PORT` 并在安全库保存 `jupyter:http://127.0.0.1:<port>` 的 token；Colab 用已授权账号）。每个会话使用独立内核，执行 Python 片段前由宿主显示确认摘要；断线不重放代码，需对账或人工核实。关闭页面不会取消作业，重新打开按本地持久化记录追赶状态。
+6. 停用/卸载前查看摘要：未完成云端作业、待核实作业、尚未释放的自建实例、借用实例和已连接会话都会列出。**停用插件不会释放云端实例，也不会撤销授权，自动回收会暂停。** 请先在插件内断开会话并释放自建实例。卸载默认保留私有状态目录，宿主会显示保留位置。
 
 ## 保存和运行
 
@@ -24,9 +35,10 @@ Windows 上可用 `python.exe` 调用构建脚本。省略参数时默认按构�
 
 ## 宿主接口
 
-标准输入输出为逐行 JSON RPC。`prepare` 使用 `generation` 和 `plugins[0].{instanceId,stateDir}`，返回 `state:prepared,lifecycleVersion:1`；`activate` 后等 `published` 才接管 SQLite 和执行锁；`retiring` 停止派发、回收后释放。两个交接动作均回 `{ok:true}`。只读 `describe` 声明以下动作：
+标准输入输出为逐行 JSON RPC。`prepare` 使用 `generation` 和 `plugins[0].{instanceId,stateDir}`，返回 `state:prepared,lifecycleVersion:1`；`activate` 后等 `published` 才接管 SQLite、云端记录和执行锁；`retiring` 停止派发、回收后释放。两个交接动作均回 `{ok:true}`。只读 `describe` 声明以下动作：
 
 - `snapshot({}) → Snapshot`（当前文档和最多 100 个近期运行，活动优先，受 256 KiB 限制）；`events({runId,after}) → {events,run}`，从 0 起按最后一个 `seq` 增量读取，时间为 Unix 毫秒。输出按行限量、轮转。
-- `retireAction: 'retireSummary'`，`retireSummary({}) → {summary}`；无排队、执行、取消中或待核实事项时为空字符串。
+- `retireAction: 'retireSummary'`，`retireSummary({}) → {summary}`；合并本机未完成任务与云端未完成/待核实作业、自建未释放实例、借用实例和会话摘要，没有未完成事项时为空字符串。
 - `saveSnippet(Snippet) → Snippet`、`saveWorkflow(Workflow) → Workflow` 直接返回新修订。
 - `start({workflowId,revision,params}) → Run`、`cancel({runId}) → Run` 由宿主先发 `phase:preview` 得 `{summary,revision}`。用户确认后将该不透明字符串放入 `phase:execute` 调用的顶层 `revision`，业务参数原样保留；不能替代参数里的数字工作流修订。返回的是受理状态，通过 `events` 查看终态。
+- Colab/内核动作由 `adapters.Cloud.describe_actions()` 追加，接口与 DTO 见 `backend/adapters/INTERFACE.md`。`cloudStatus` 只读来自 `cloudStatus`；所有写操作都是 confirm 并返回异步 `jobId`，进度通过 `cloudStatus({})` 本地快照读取。

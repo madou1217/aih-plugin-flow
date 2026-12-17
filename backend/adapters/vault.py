@@ -26,8 +26,13 @@ def _access(method, key, *args):
         raise CloudError('KEYRING', '系统安全存储不可用，请在目标设备解锁或重新授权') from None
 
 
+def lookup(key):
+    """Return the stored value or None; caller must never expose it."""
+    return _access('get_password', key)
+
+
 def secret(key):
-    value = _access('get_password', key)
+    value = lookup(key)
     check(value, '缺少系统凭据，请在目标设备配置或重新授权', 'CREDENTIAL_REQUIRED')
     return value
 

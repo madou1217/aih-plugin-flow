@@ -85,10 +85,10 @@ class Jupyter:
             check(linked == [sid], '无法确认内核独占，操作已阻止', 'BUSY')
         return kernel
 
-    def ready(self, session, task):
+    def ready(self, session, task, reconnect=False):
         kernel = self.verify(session, exclusive=True)
         check(kernel.get('connections') == 0, '该内核正在使用中', 'BUSY')
-        if kernel.get('execution_state') == 'starting':
+        if reconnect or kernel.get('execution_state') == 'starting':
             # Jupyter Server completes kernel_info negotiation on the first channel.
             # Do not send an empty execute_request or leave an idle socket running.
             with self.channel(session, str(uuid4())):
@@ -100,11 +100,12 @@ class Jupyter:
                     task.wait(0.5)
         check(kernel.get('execution_state') == 'idle', '新内核未就绪，请对账', 'UNVERIFIED')
 
-    def disconnect(self, session):
+    def disconnect(self, session, verify_only=False):
         try:
             kernel = self.verify(session, exclusive=True)
             check(kernel.get('connections') == 0 and kernel.get('execution_state') == 'idle',
                   '内核还有连接或未空闲，不关闭会话', 'BUSY')
+            check(not verify_only, '原会话仍存在，未重复删除', 'UNVERIFIED')
             self._api('sessions/' + session['sessionId'], 'DELETE')
         except HttpError as exc:
             if exc.status != 404:
@@ -204,6 +205,8 @@ def execute(task, session, connect, code):
                     if msg.get('parent_header', {}).get('msg_id') != msg_id:
                         continue
                     kind, content = msg['header']['msg_type'], msg['content']
+                    if msg['channel'] == 'iopub':
+                        task.output.collect(kind, content)
                     if kind == 'status' and msg['channel'] == 'iopub':
                         state = content['execution_state']
                         if state == 'busy':

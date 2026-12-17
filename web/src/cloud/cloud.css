@@ -1,0 +1,26 @@
+.cloud-page.page { height: auto; min-height: 100%; max-width: 1380px; margin: auto; gap: var(--gap); }
+.cloud-page .sheet { flex: none; overflow: visible; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.cloud-page .stack { gap: var(--gap); }
+.cloud-page .inline-error { padding: 0; }
+.cloud-columns { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; gap: var(--gap); min-width: 0; padding: 0; margin: 0; border: 0; }
+.cloud-columns .choice { background: var(--editor); border-color: var(--line); }
+.cloud-columns .choice[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.cloud-metrics, .cloud-offers, .cloud-fields, .cloud-source { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cloud-source { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.cloud-offers { grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); max-height: 215px; overflow: auto; padding: 3px; margin: -3px; }
+.cloud-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cloud-metrics > div { display: grid; align-content: start; gap: 4px; background: var(--soft); padding: 10px 12px; border-radius: 9px; overflow-wrap: anywhere; }
+.cloud-metrics strong { font-size: 15px; }
+.cloud-setup.stack, .cloud-resource.stack { gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.cloud-agree { display: flex; align-items: start; gap: 7px; font-size: 12px; color: var(--muted); }
+.cloud-agree input { flex: none; margin-top: 3px; accent-color: var(--accent); }
+.cloud-page .editor { height: clamp(165px, 28vh, 380px); flex: none; }
+.cloud-jobs { max-height: 200px; overflow: auto; display: grid; gap: 4px; padding: 3px; margin: -3px; }
+.cloud-output { font: 12px/1.6 var(--mono); background: var(--editor); padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 8px; max-height: 250px; overflow: auto; }
+@media (max-width: 780px) {
+  .cloud-columns { grid-template-columns: minmax(0, 1fr); }
+  .cloud-metrics { gap: 5px; }
+  .cloud-metrics > div { padding: 8px; }
+  .cloud-metrics strong { font-size: 13px; }
+}
+@media (max-width: 390px) { .cloud-fields { grid-template-columns: minmax(0, 1fr); } }

@@ -2,7 +2,7 @@
 @import './panels.css';
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #f4f7f9;
   --surface: #fff;
   --soft: #eef3f5;
@@ -31,8 +31,10 @@
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
 }
+:root[data-theme='light'] { color-scheme: light; }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
+    color-scheme: dark;
     --bg: #10191e;
     --surface: #18252c;
     --soft: #22343d;
@@ -52,6 +54,27 @@
     --powershell: #c6a8ff;
     --editor: #121e24;
   }
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+    --bg: #10191e;
+    --surface: #18252c;
+    --soft: #22343d;
+    --line: #344850;
+    --text: #e5f0f1;
+    --muted: #9cb3bc;
+    --accent: #64e0c2;
+    --accent-soft: #193e39;
+    --on-accent: #0a322a;
+    --success: #80dbac;
+    --warning: #f2bd70;
+    --danger: #ff9299;
+    --shadow: 0 4px 14px #0002;
+    --grid: #31444d;
+    --edge: #638694;
+    --python: #89b3ff;
+    --powershell: #c6a8ff;
+    --editor: #121e24;
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
 body, #root { margin: 0; min-width: 0; }

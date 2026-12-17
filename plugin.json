@@ -3,18 +3,26 @@
   "protocolVersion": 1,
   "kind": "capability",
   "pluginId": "aih.flow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "engines": { "aih": ">=0.0.0" },
   "runtime": "process",
   "entry": "backend/main.py",
-  "exec": { "argv": ["python3", "-I", "-B", "-u", "-X", "utf8", "backend/main.py"], "env": [] },
+  "exec": {
+    "argv": ["python3", "-I", "-B", "-u", "-X", "utf8", "backend/main.py"],
+    "env": ["FLOW_COLAB_CLIENT_ID", "FLOW_COLAB_DESKTOP", "FLOW_JUPYTER_PORT"]
+  },
   "targets": ["darwin-arm64", "darwin-x64"],
   "stateSchemaVersion": 1,
   "permissions": {
-    "network": [],
+    "network": [
+      "https://accounts.google.com",
+      "https://oauth2.googleapis.com",
+      "https://www.googleapis.com",
+      "https://colaboratory.googleapis.com"
+    ],
     "filesystem": { "read": ["state"], "write": ["state"] },
     "secrets": [],
-    "environment": []
+    "environment": ["FLOW_COLAB_CLIENT_ID", "FLOW_COLAB_DESKTOP", "FLOW_JUPYTER_PORT"]
   },
   "contributes": [
     { "id": "aih.flow.ui", "capability": "ui", "version": 1 }

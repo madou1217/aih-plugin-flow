@@ -51,7 +51,8 @@ class Connection:
         self.url = info['url'].rstrip('/')
         self.identity = digest([self.runtime, self.url])
         self.headers = {'X-Colab-Runtime-Proxy-Token': info['token']}
-        self.expiry = datetime.fromisoformat(info['expireTime'].replace('Z', '+00:00'))
+        stamp = re.sub(r'(\.\d{6})\d+', r'\1', info['expireTime'])
+        self.expiry = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
         check(info['token'] and not self.expiring(5), '连接凭据已过期', 'EXPIRED')
 
     def expiring(self, seconds=60):
@@ -71,7 +72,7 @@ class Colab:
             for attempt in range(2):
                 token = self.oauth.token(self.account, force=bool(attempt))
                 try:
-                    version = 'v1/' if path.startswith('operations/') else 'v1beta/'
+                    version = 'v1/' if path == 'operations' or path.startswith('operations/') else 'v1beta/'
                     return receive(session, method, BASE + version + path,
                                    headers={'Authorization': 'Bearer ' + token}, **kwargs)
                 except HttpError as exc:
@@ -90,11 +91,26 @@ class Colab:
     def runtimes(self):
         return [allocation(raw) for raw in self._call('runtimes').get('runtimes', [])]
 
-    def create(self, job):
+    def eligible(self, job):
         check(any(item['key'] == job['spec'] and item['eligible'] for item in self.offers()),
               '规格资格已变更，请刷新后重新选择；资格不保证库存', 'INELIGIBLE')
+
+    def create(self, job):
         return self._call('runtimes', 'POST', json={'runtimeSpec': job['spec']},
                           params={'runtimeId': job['runtimeId'], 'requestId': job['requestId']})
+
+    def find_request(self, request_id):
+        # Only a server-provided request binding, never a runtime name or list position.
+        params = {'pageSize': 100}
+        for _ in range(5):
+            result = self._call('operations', params=params)
+            for op in result.get('operations', []):
+                if op.get('metadata', {}).get('requestId') == request_id:
+                    return operation_name(op.get('name'))
+            if not result.get('nextPageToken'):
+                break
+            params['pageToken'] = result['nextPageToken']
+        check(False, '无法按原申请核实操作，请在 Colab 手动核实；不会重新申请', 'UNVERIFIED')
 
     def operation(self, name):
         return self._call(operation_name(name))

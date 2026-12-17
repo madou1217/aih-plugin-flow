@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import type { Snapshot, Snippet } from './api';
+import { Cloud } from './cloud';
 import { addToFlow, Compose } from './compose';
 import { useDocuments } from './documents';
 import { Icon, type IconName } from './icons';
@@ -12,7 +13,7 @@ import { blankFlow, editFlow } from './workflow';
 import './main.css';
 
 const pages = [
-  ['compose', 'graph', '编排'], ['snippets', 'snippet', '片段'], ['runs', 'runs', '运行记录'], ['cloud', 'cloud', '算力'],
+  ['cloud', 'cloud', 'Colab'], ['compose', 'graph', '编排'], ['snippets', 'snippet', '片段'], ['runs', 'runs', '运行记录'],
 ] as const satisfies readonly [string, IconName, string][];
 type Page = typeof pages[number][0];
 
@@ -34,7 +35,7 @@ function Instance({ snapshot, verified }: { snapshot: Snapshot; verified?: numbe
 
 function Workspace({ session }: { session: Session }) {
   const { snapshot, verified, refresh, busy, error, setError } = session;
-  const [page, setPage] = useState<Page>('compose');
+  const [page, setPage] = useState<Page>('cloud');
   const [selected, select] = useState('');
   const [run, setRun] = useState('');
   const flows = useDocuments(snapshot.workflows, blankFlow, editFlow);
@@ -76,10 +77,9 @@ function Workspace({ session }: { session: Session }) {
         snippet={snippet} showRun={id => { setRun(id); setPage('runs'); }} />}
       {page === 'snippets' && <Snippets docs={snippets} session={session} blocked={blocked} target={flows.current.name} attach={attach} />}
       {page === 'runs' && <Runs id={run} select={setRun} session={session} edit={id => { flows.select(id); select(''); navigate('compose'); }} />}
-      {page === 'cloud' && <>
-        {/* CloudPanel mounts here with snapshot and refresh; the viewport owns scrolling. */}
+      {page === 'cloud' && <Cloud snippets={snapshot.snippets}>
         <Instance snapshot={snapshot} verified={verified} />
-      </>}
+      </Cloud>}
     </main>
   </div>;
 }

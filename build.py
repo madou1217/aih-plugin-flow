@@ -7,7 +7,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ('main', 'store', 'graph', 'runner', 'processes')
+MODULES = ('main', 'store', 'graph', 'runner', 'processes', 'desktop')
+ADAPTERS = ('__init__', 'cloud', 'colab', 'contract', 'journal', 'jupyter', 'oauth', 'output', 'resources', 'transport', 'vault')
 UI = 'ui/aih.flow.ui'
 
 
@@ -17,10 +18,13 @@ def inputs(target):
         manifest['exec']['argv'][0] = 'python.exe'
         manifest['targets'] = ['win32-arm64', 'win32-x64']
     files = {'plugin.json': (json.dumps(manifest, indent=2) + '\n').encode()}
-    for module in MODULES:
-        name = f'backend/{module}.py'
+    names = [f'backend/{module}.py' for module in MODULES]
+    names += [f'backend/adapters/{module}.py' for module in ADAPTERS]
+    names.append('backend/adapters/requirements.txt')
+    for name in names:
         files[name] = (ROOT / name).read_bytes()
-        compile(files[name], name, 'exec')
+        if name.endswith('.py'):
+            compile(files[name], name, 'exec')
     size = 0
     for name in ('main.js', 'main.css'):
         source = ROOT / 'web' / 'dist' / name
@@ -43,14 +47,20 @@ def assemble(target, output):
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Never include a stale file, local database or signing key in a rebuild.
     if dest.exists():
-        for folder in ('', 'backend', 'ui', UI):
-            base = dest / folder
-            if base.exists():
-                for path in base.iterdir():
-                    rel = path.relative_to(dest).as_posix()
-                    known = rel in files if path.is_file() else rel in ('backend', 'ui', UI)
-                    if path.is_symlink() or not known:
-                        raise SystemExit('Output contains unrelated entries; use a fresh directory.')
+        if dest.is_symlink() or not dest.is_dir():
+            raise SystemExit('Choose a dedicated output directory.')
+        for root, dirs, names in os.walk(dest, followlinks=False):
+            base = Path(root)
+            for name in list(dirs):
+                path = base / name
+                rel = path.relative_to(dest).as_posix()
+                if path.is_symlink() or not any(item.startswith(rel + '/') for item in files):
+                    raise SystemExit('Output contains unrelated entries; use a fresh directory.')
+            for name in names:
+                path = base / name
+                rel = path.relative_to(dest).as_posix()
+                if path.is_symlink() or rel not in files:
+                    raise SystemExit('Output contains unrelated entries; use a fresh directory.')
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         for name, data in files.items():
             path = Path(temp) / name

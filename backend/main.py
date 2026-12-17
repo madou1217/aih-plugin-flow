@@ -12,6 +12,7 @@ import sys
 BACKEND = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND))  # -I excludes the script directory as well as cwd.
 
+from adapters import Cloud, CloudError
 import graph
 from graph import FlowError, check, digest, encode, fields, identifier, number, size, text
 import processes
@@ -31,6 +32,8 @@ ACTIONS = (
 DESCRIPTOR = dict(schemaVersion=1, title='Flow', retireAction='retireSummary', actions=[
     dict(name=name, label=label, mode=mode) for name, label, mode in ACTIONS
 ])
+DESCRIPTOR['actions'].extend(Cloud.describe_actions())
+CLOUD_ACTIONS = {item['name'] for item in Cloud.describe_actions()}
 OK = {'ok': True}
 
 
@@ -91,20 +94,30 @@ def start_summary(plan, rid):
 class Workbench:
     def __init__(self, db):
         self.db = db
+        self.cloud = Cloud(str(db.root))
         self.runner = Runner(db)
         self.secret = secrets.token_bytes(32)  # Preview cannot cross a publication.
 
     def close(self):
-        self.runner.shutdown()
-        self.db.close()
+        try:
+            self.cloud.close()
+        finally:
+            self.runner.shutdown()
+            self.db.close()
 
     def call(self, value):
         fields(value, ('schemaVersion', 'kind', 'action', 'params', 'phase', 'requestId'), ('revision',))
         check(size(value) <= 256 * 1024, '请求超过 256 KiB', 'limit')
         action, params = value['action'], value['params']
         request = text(value['requestId'], 256)
+        check(isinstance(params, dict), '未知动作或参数类型无效')
+        if action in CLOUD_ACTIONS:
+            try:
+                return self.cloud.call(action, params, value['phase'], request, value.get('revision', ''))
+            except CloudError as exc:
+                raise FlowError(re.sub('[^a-z0-9_]', '_', str(exc.code).lower()), str(exc)) from None
         mode = next((mode for name, _, mode in ACTIONS if name == action), None)
-        check(mode and isinstance(params, dict), '未知动作或参数类型无效')
+        check(mode, '未知动作或参数类型无效')
         if mode == 'confirm':
             return self.confirm(action, params, request, value['phase'], value.get('revision'))
         check(value['phase'] == 'execute' and not value.get('revision'), '此动作无需预览')
@@ -121,7 +134,9 @@ class Workbench:
                 return db.events(identifier(params['runId']), number(params['after']))
             fields(params, ())
             if action == 'retireSummary':
-                return db.summary()
+                local = db.summary().get('summary', '')
+                cloud = self.cloud.retire_summary()
+                return {'summary': '\n'.join(part for part in (local, cloud) if part)}
             return db.snapshot(sys.platform, list(processes.interpreters()))
 
     def confirm(self, action, params, request, phase, revision):

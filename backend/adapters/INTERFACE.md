@@ -2,7 +2,10 @@
 
 `from adapters import Cloud`。`Cloud.describe_actions()` 是无副作用的静态方法，返回
 `[{name, label, mode}]`。只在 **published** 后创建一个 `Cloud(state_dir: str)`，停止时
-`close()`。后端原样转发 `call(action: str, params: dict, phase: str, request_id: str,
+`close()`；返回表示写锁已释放，超时抛 `CloudError`（`CLOSE_TIMEOUT`），不能发送成功回执。
+桌面向导在目标机配置安全库和环境后调用 `cloud.configure_desktop(client_id: str) -> None`，
+只更新内存配置，不授权。客户端已配置时不覆盖；这是后端接口，不是页面动作。
+后端原样转发 `call(action: str, params: dict, phase: str, request_id: str,
 revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(error)` 可展示。
 
 面板只调用 `window.aih.call(action, params)`。只读动作直接读取；confirm 动作必须由宿主先
@@ -14,16 +17,16 @@ revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(erro
 | 动作 | params（字段均必填，拒绝额外字段） | 语义 |
 | --- | --- | --- |
 | `cloudStatus` | `{}` | 唯一 read；本地快照，不联网、不读取系统凭据 |
+| `colabSetup` | `{}` | 目标设备 127.0.0.1 短时配置向导（180 秒、一次性 state/nonce），由用户选择 Google 桌面应用 OAuth 客户端 JSON；只保存 client_id 与系统安全库中的 client_secret，不授权、不联网、不申请实例 |
 | `colabAuthorize` | `{scope: 'readonly' 或 'full'}` | 目标设备系统浏览器 PKCE；更换账号须先撤销 |
 | `colabRevoke` | `{}` | 撤销当前授权，不等于释放实例 |
 | `colabRefresh` | `{}` | 只读刷新订阅、规格；full 另刷新实例列表 |
 | `colabCreate` | `{spec: Spec, maxMinutes: 1..1440 的整数, releasePolicy: 'manual' 或 'whenIdle'}` | spec 取 eligible 的 specs[i].key；本地时限不是 CU 硬上限，资格不保证库存 |
 | `colabRelease` | `{runtimeId: string}` | 仅有本插件创建回执、身份一致且无占用的实例 |
 | `jupyterConnect` | `{runtimeId: string}` | `local` 指自管；Colab 需 full。新建隔离会话，不接管已有内核 |
+| `jupyterReconnect` | `{sessionId: string}` | 原会话身份、独占内核、通道复核，不重放代码 |
 | `jupyterExecute` | `{sessionId: string, code: string}` | 仅执行已确认代码，断线不重放 |
 | `jupyterDisconnect` | `{sessionId: string}` | 仅断开本插件创建的会话，不释放借用实例 |
-| `comfyProbe` | `{}` | 自管回环服务，探测设备、版本和本地归档空间 |
-| `comfySubmit` | `{workflow: object}` | 自管 ComfyUI API 格式节点映射，不包 prompt，不接收 UI graph、脚本或凭据 |
 | `cloudCancel` | `{jobId: string}` | 请求取消目标作业；不表示远端已终止或资源已释放 |
 | `cloudReconcile` | `{jobId: string}` | 对账已有作业，以原作业状态为准，不重复提交工作负载 |
 
@@ -35,26 +38,45 @@ type Job = {
   jobId: string; action: string;
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'succeeded' | 'failed' | 'unknown';
   message: string; createdAt: number; updatedAt: number;
-  runtimeId?: string; sessionId?: string; promptId?: string;
+  runtimeId?: string; sessionId?: string; output?: string; deadline?: number; automatic?: boolean;
   artifacts?: {name: string; size: number; sha256: string; path: string}[];
 };
+type Desktop = {configured: boolean; pending: boolean; message: string; managed: boolean};
 type CloudStatus = {
-  device: string;
-  capabilities: {oauth: boolean; jupyter: boolean; comfy: boolean; missing: string[]};
+  device: string; serverTime: number; refreshedAt: number | null;
+  capabilities: {oauth: boolean; jupyter: boolean; local: boolean; missing: string[]};
+  desktop: Desktop;
   account: null | {id: string; scope: 'readonly' | 'full'};
   subscription: null | {tier: string; cuBalance: null; cuRate: null};
   specs: {key: Spec; eligible: boolean}[];
-  runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string}[];
-  sessions: {sessionId: string; runtimeId: string; kernelId: string; status: string}[];
+  runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
+    createdAt?: number; deadline?: number; verifiedAt?: number; releasedAt?: number;
+    releasePolicy?: 'manual' | 'whenIdle'; createJob?: string; releaseJob?: string;
+    releaseStatus: 'manual' | 'armed' | 'releasing' | 'released' | 'borrowed' | 'unverified' | 'manualRequired'}[];
+  sessions: {sessionId: string; runtimeId: string; kernelId: string; status: string; verifiedAt?: number}[];
   jobs: Job[];
-  comfy: null | {version: string; devices: {name: string; type: string; vramTotal: number; vramFree: number}[]; freeBytes: number};
 };
 ```
 
-显示 `account.id` 为匿名标识，`cuBalance` / `cuRate` 为 null 时显示“未知”，**不能用订阅推算余额**。
-`artifacts[].path` 是相对插件私有 state_dir 的归档路径，不是下载 URL。UI 不处理凭据、连接地址、
-代理或 iframe 登录。云端不可用时仍可使用基础插件。可选依赖见 `requirements.txt`，由目标端安装。
-目标端配置 `FLOW_COLAB_DESKTOP=1`、`FLOW_COLAB_CLIENT_ID`，桌面客户端 secret 存系统安全库
-服务 `aih-plugin-flow`、条目 `desktop:<clientId>`。`FLOW_JUPYTER_PORT`、`FLOW_COMFY_PORT`
-仅指 127.0.0.1 端口；自管 Jupyter token 在同一安全库 `jupyter:http://127.0.0.1:<port>`，
-只有隔离无凭据环境显式 `FLOW_JUPYTER_ANONYMOUS=1`。不向前端暴露这些配置。
+倒计时用 `deadline - serverTime`，不是扣费保证。`whenIdle` 在创建时明确授权自动释放：
+**本次执行结束、取消、断开或到期后**尝试核实本次独占空闲会话，关闭后再核实实例无其他占用并释放。
+`manual` 必须手动操作。`released` 代表 GET 和列表均已回查。`unverified` / `manualRequired`
+不等于已释放，需对账或手动处理。自管 Jupyter 按钮看 `capabilities.local`。`job.output` 仅为当前
+进程最近 16 次有输出作业的脱敏纯文本节选（最多 2048 字符加省略号），不持久化；不得作为 HTML 渲染。
+`cloudReconcile` 沿用原 jobId。显示 `account.id` 为匿名标识，`cuBalance` / `cuRate` 为 null 时
+显示“未知”，**不能用订阅推算余额**。`artifacts[].path` 是相对插件私有 state_dir 的归档路径，
+不是下载 URL。UI 不处理凭据、连接地址、代理或 iframe 登录。云端不可用时仍可使用基础插件。
+可选依赖见 `requirements.txt`，由目标端安装。
+
+桌面向导只使用 `desktop.py`：页面只绑定 `127.0.0.1` 随机端口，校验 Host、Origin、请求方法、
+Content-Type、Content-Length、一次性 state、页面 nonce 与 32 KiB 上限，响应统一 CSP
+`default-src 'none'` 加同源脚本/样式、`no-store`、不分页不写日志。只接受 Google Cloud 下载的
+`installed` 客户端 JSON（client_id 格式、client_secret、官方 auth_uri/token_uri、redirect_uris），
+不信任输入里的认证地址。客户端 secret 仅存系统安全库服务 `aih-plugin-flow`、条目
+`desktop:<clientId>`；同一 key 已有不同 secret 时拒绝覆盖。插件私有状态只持久化
+`desktopClient`（非敏感 client_id）；启动时若环境未显式管理则加载它。目标端环境变量
+`FLOW_COLAB_DESKTOP=1`、`FLOW_COLAB_CLIENT_ID` 由环境显式提供时视为 `managed`，向导拒绝覆盖。
+`FLOW_JUPYTER_PORT` 仅指 127.0.0.1 端口；自管 Jupyter token 在同一安全库
+`jupyter:http://127.0.0.1:<port>`。匿名模式不写入清单、不随执行环境传递，不得为测试关闭认证。
+`permissions.network` 只声明固定 HTTPS 来源；Colab Jupyter 的动态地址来自已鉴权 API 返回，
+权限声明不是 OS 沙箱。

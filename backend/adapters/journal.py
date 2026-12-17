@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .output import TextOutput
 from .transport import CloudError, check
 
 ACTIVE = ('queued', 'running', 'cancelling')
@@ -152,6 +153,7 @@ class Task:
         self.db = journal
         self.job = job
         self.stopped = stopped
+        self.output = TextOutput()
 
     def check_open(self):
         check(not self.stopped.is_set(), '代次交接中，请核实原操作', 'CLOSED')
