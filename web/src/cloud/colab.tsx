@@ -3,10 +3,7 @@ import { Icon } from '../icons';
 import { Field } from '../ui';
 import { active, dateLabel, labels, specLabel, type Machine, type Panel, type Spec } from './controller';
 
-const tiers: Record<string, string> = {
-  SUBSCRIPTION_TIER_FREE: '免费', SUBSCRIPTION_TIER_PRO: 'Pro', SUBSCRIPTION_TIER_PLUS: 'Pro+',
-  SUBSCRIPTION_TIER_PRO_PLUS: 'Pro+', SUBSCRIPTION_TIER_UNSPECIFIED: '未指定'
-};
+const fmt = (n?: number | null) => n == null ? '未知' : Number(n).toFixed(2);
 const signature = (s: Spec) => JSON.stringify([s.variant, s.accelerator, s.shape]);
 const tagTone = (status: string) => ['ready', 'available', 'connected', 'released'].includes(status) ? 'succeeded'
   : ['creating', 'pending', 'allocated', 'starting', 'releasing'].includes(status) ? 'running'
@@ -39,9 +36,9 @@ export function Account({ panel }: { panel: Panel }) {
       <span class={`tag ${account ? 'succeeded' : ''}`}>{account ? `${accounts.length} 个授权账号` : '未连接账号'}</span>
     </div>
     <div class="cloud-metrics">
-      <div><small>Colab 订阅</small><strong>{subscription ? tiers[subscription.tier] || subscription.tier : '待查询'}</strong></div>
+      <div><small>活动实例</small><strong>{subscription?.assignmentsCount ?? '—'}</strong></div>
       <div><small>可用规格</small><strong>{account && data.refreshedAt ? `${data.specs.filter(i => i.eligible).length} / ${data.specs.length}` : '—'}</strong></div>
-      <div><small>CU 余额 / 费率</small><strong>{subscription?.cuBalance ?? '未知'} / {subscription?.cuRate ?? '未知'}</strong></div>
+      <div><small>CU 余额 / 每小时费率</small><strong>{subscription ? `${fmt(subscription.cuBalance)} / ${fmt(subscription.cuRate)}` : '待同步'}</strong></div>
     </div>
     {accounts.length > 0 && <div class="cloud-accounts stack" role="list" aria-label="已授权 Colab 账号">
       {accounts.map(item => {
@@ -56,7 +53,7 @@ export function Account({ panel }: { panel: Panel }) {
       })}
     </div>}
     {account ? <small>当前账号云端清单 · {dateLabel(data.refreshedAt)}</small> :
-      <p>使用 google-colab-cli 内置的官方 OAuth 客户端授权 Google 账号；无需 Google Cloud 项目、启用 API 或自建 OAuth 客户端。订阅附带的 Colab 权益（CPU/GPU/TPU、高内存等）由被授权的 Google 账号决定。</p>}
+      <p>使用 google-colab-cli 内置的官方 OAuth 客户端与同一 Colab 会话后端接口授权账号；无需 Google Cloud 项目、启用 API 或自建 OAuth 客户端。订阅附带的 Colab 权益（CPU/GPU/TPU、高内存等）由被授权的 Google 账号决定。</p>}
     <small role="status">{auth.message}</small>
     <div class="inline wrap">
       {!account && <button class="btn primary" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize')}>
@@ -101,7 +98,7 @@ export function Offers({ panel }: { panel: Panel }) {
       ? 'whenIdle：本次执行结束、取消、断开或到期后，尝试关闭独占空闲会话；仅当能核实无其他占用时才释放自建实例，离线或无法核实时需手动处理。'
       : 'manual：本地时限只停止派发，不会自动释放；实例可能继续计费，必须自行释放。'}</p>
     <label class="cloud-agree"><input type="checkbox" checked={agreed} disabled={!canCreate} onChange={e => agree(e.currentTarget.checked)} />
-      <span>接受按实际用量扣费。本地时限不是 CU 硬上限，余额与费率未知；设备离线或实例占用可能导致继续计费。</span></label>
+      <span>接受按实际用量扣费。本地时限不是 CU 硬上限，余额与费率以「同步 Colab」结果为准；设备离线或实例占用可能导致继续计费。</span></label>
     <div class="row wrap"><button class="btn primary" disabled={!canCreate || !agreed} onClick={() => {
       if (!selected || !canCreate || !agreed) return;
       agree(false);

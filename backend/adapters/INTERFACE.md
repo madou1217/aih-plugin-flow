@@ -18,9 +18,9 @@ revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(erro
 | `colabAuthorize` | `{}` | 使用 google-colab-cli 官方 OAuth 客户端在目标设备系统浏览器完成 Google PKCE 授权；新增账号或更新同账号并设为当前账号，其他账号保留 |
 | `colabSelectAccount` | `{accountId: string}` | 切换当前操作账号；不合并或改投其他账号的实例与作业 |
 | `colabRevoke` | `{}` | 撤销**当前账号**授权（有活动或待核实作业时拒绝）；其他账号保留；不等于释放实例 |
-| `colabRefresh` | `{}` | 只读刷新当前账号的 Colab 订阅、规格资格和实例清单 |
+| `colabRefresh` | `{}` | 只读刷新当前账号的 CU 余额/费率、活动实例数、可用 GPU/TPU 规格资格和实例清单 |
 | `colabCreate` | `{spec: Spec, maxMinutes: 1..1440 的整数, releasePolicy: 'manual' 或 'whenIdle'}` | spec 取 eligible 的 specs[i].key；本地时限不是 CU 硬上限，资格不保证库存 |
-| `colabRelease` | `{runtimeId: string}` | 仅有本插件创建回执、身份一致且无占用的实例 |
+| `colabRelease` | `{runtimeId: string}` | 仅有本插件创建回执（分配 endpoint + 规格 identity）、身份一致且无占用的实例；释放为 `unassign` 后按分配清单回查 |
 | `jupyterConnect` | `{runtimeId: string}` | `local` 指自管；Colab 用当前已授权账号。新建隔离会话，不接管已有内核 |
 | `jupyterReconnect` | `{sessionId: string}` | 原会话身份、独占内核、通道复核，不重放代码 |
 | `jupyterExecute` | `{sessionId: string, code: string}` | 仅执行已确认代码，断线不重放 |
@@ -47,7 +47,7 @@ type CloudStatus = {
   auth: AuthInfo;
   account: Account | null;
   accounts: Account[];
-  subscription: null | {tier: string; cuBalance: null; cuRate: null};
+  subscription: null | {cuBalance: number | null; cuRate: number | null; assignmentsCount?: number | null};
   specs: {key: Spec; eligible: boolean}[];
   runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
     createdAt?: number; deadline?: number; verifiedAt?: number; releasedAt?: number;
@@ -64,21 +64,29 @@ type CloudStatus = {
 不等于已释放，需对账或手动处理。自管 Jupyter 按钮看 `capabilities.local`。`job.output` 仅为当前
 进程最近 16 次有输出作业的脱敏纯文本节选（最多 2048 字符加省略号），不持久化；不得作为 HTML 渲染。
 `cloudReconcile` 沿用原 jobId。显示 `account.email`（若 OAuth 身份声明提供）或匿名 `account.id`，
-`cuBalance` / `cuRate` 为 null 时显示“未知”，**不能用订阅推算余额**。`artifacts[].path` 是相对
+`cuBalance` / `cuRate` / `assignmentsCount` 来自后端 `/tun/m/ccu-info`，为 null 时显示“未知”，**不能用订阅推算余额**。`artifacts[].path` 是相对
 插件私有 state_dir 的归档路径，不是下载 URL。UI 不处理凭据、连接地址、代理或 iframe 登录。
 云端不可用时仍可使用基础插件。可选依赖见 `requirements.txt`，由目标端安装。
 
 **OAuth 与 Colab 权益：** 插件复用 `google-colab-cli`（Apache-2.0）内置的公开 OAuth 客户端配置，
 并请求与其相同的公开 scope（`openid`、`userinfo.profile`、`userinfo.email`、
-`cloud-platform`、`colaboratory`、`drive.file`）；该官方客户端已获 Colab API
-`colaboratory.googleapis.com` 白名单许可，因此**不需要 Google Cloud 项目、启用 API、自建 OAuth
+`cloud-platform`、`colaboratory`、`drive.file`），因此**不需要 Google Cloud 项目、启用 API、自建 OAuth
 客户端或 gcloud**。授权在目标设备打开系统浏览器，回调仅绑定 `127.0.0.1` 随机端口（180 秒、一次性
 state、PKCE S256、nonce；Host 仅允许 `localhost:<port>` / `127.0.0.1:<port>`），ID token 校验
 audience 与 nonce 后才把刷新令牌保存到系统安全库服务 `aih-plugin-flow`、条目
-`refresh:<namespace>:<accountId>:<grant>`；访问令牌仅保存在当前进程内存。Colab 订阅/规格资格与
-运行时通过 Google Colab REST API（`https://colaboratory.googleapis.com/v1beta`，参考
-<https://developers.google.com/colab/api/reference/rest>）读取；运行时 Jupyter 连接使用
-`connectionInfo.url` 与短时 `X-Colab-Runtime-Proxy-Token`，到期通过 `runtimes.get` 刷新。
+`refresh:<namespace>:<accountId>:<grant>`；访问令牌仅保存在当前进程内存。
+
+**Colab 会话后端（与 google-colab-cli 默认路径一致）：** `https://colab.research.google.com/tun/m`：
+`GET ccu-info` 返回 `currentBalance`、`consumptionRateHourly`、`assignmentsCount`、`eligibleGpus`、
+`eligibleTpus`；`GET assignments` 返回分配清单（`endpoint`、`accelerator`、`variant`、
+`machineShape`、`runtimeProxyInfo`）；`GET assign?nbh=&variant=&accelerator=[&shape=hm]` 返回既有
+分配或待确认 XSRF token，`POST assign` 带 `X-Goog-Colab-Token` 和相同参数完成分配；释放为
+`GET unassign/<endpoint>` 取 XSRF 后 `POST unassign/<endpoint>`。响应可带 XSSI 前缀 `)]}'`。
+运行时的 `runtimeId` 即分配 `endpoint`；身份校验用 `digest([endpoint, spec])`。运行时代理连接
+使用 `runtimeProxyInfo.url` 与 `X-Colab-Runtime-Proxy-Token`（短时 token 由 `assignments` 重新获取，
+Kernel 通道同时携带 `token`/`colab-runtime-proxy-token` 参数与 `X-Colab-Client-Agent: colab-cli`）。
+未使用 `colaboratory.googleapis.com` Public REST API：该服务需要额外启用/配额项目，官方 CLI 的
+公开客户端调用会返回 HTTP 403 `SERVICE_DISABLED`（已实测），而上述会话后端接口对同一授权可用。
 插件不读取 Gemini 登录态、AIH 账号凭据或浏览器 cookie。
 
 **多账号模型：** 官方 OAuth 客户端可授权多个 Google 账号。`accounts` 保存全部授权账号，

@@ -32,7 +32,8 @@ def digest(value):
 
 
 def identifier(value):
-    check(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value), '标识无效')
+    check(isinstance(value, str) and len(value) <= 256 and '..' not in value
+          and re.fullmatch(r'[A-Za-z0-9_.~-]{1,256}', value), '标识无效')
     return value
 
 
@@ -58,8 +59,8 @@ def http():
             raise CloudError('NETWORK', '目标不可达或连接中断，请对账后处理') from None
 
 
-def receive(session, method, url, *, limit=4 << 20, binary=False, **kwargs):
-    with session.request(method, url, allow_redirects=False, timeout=(4, 12),
+def receive(session, method, url, *, limit=4 << 20, binary=False, timeout=(4, 12), xssi=False, **kwargs):
+    with session.request(method, url, allow_redirects=False, timeout=timeout,
                          stream=True, **kwargs) as response:
         if not 200 <= response.status_code < 300:
             raise HttpError(response.status_code)
@@ -70,8 +71,11 @@ def receive(session, method, url, *, limit=4 << 20, binary=False, **kwargs):
         if binary:
             return bytes(data)
         try:
-            result = json.loads(data) if data else {}
-        except (ValueError, RecursionError):
+            text = data.decode('utf-8')
+            if xssi and text.startswith(")]}'\n"):
+                text = text[5:]
+            result = json.loads(text) if text.strip() else {}
+        except (ValueError, UnicodeDecodeError, RecursionError):
             raise CloudError('PROTOCOL', '目标未返回有效的 JSON') from None
         check(isinstance(result, (dict, list)), '目标响应格式错误', 'PROTOCOL')
         return result

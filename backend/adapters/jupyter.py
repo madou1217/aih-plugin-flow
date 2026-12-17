@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from . import vault
@@ -19,6 +20,8 @@ def loopback(name):
 
 
 class Local:
+    kind = 'local'
+
     def __init__(self):
         self.url = loopback('FLOW_JUPYTER_PORT')
         self.anonymous = os.environ.get('FLOW_JUPYTER_ANONYMOUS') == '1'
@@ -39,6 +42,7 @@ class Local:
 class Jupyter:
     def __init__(self, connection):
         self.connection = connection
+        self.colab = getattr(connection, 'kind', 'local') == 'colab'
 
     def _api(self, path, method='GET', **kwargs):
         with http() as session:
@@ -52,13 +56,38 @@ class Jupyter:
                            headers=headers, **kwargs)
 
     def python(self):
+        if self.colab:
+            return 'python3'
         specs = self._api('kernelspecs')['kernelspecs']
         check(specs.get('python3', {}).get('spec', {}).get('language', '').lower() == 'python',
               '目标缺少 python3 内核', 'KERNEL_REQUIRED')
         return 'python3'
 
-    def new_session(self, job_id, resume=False):
+    def _create_colab_kernel(self, path):
+        row = self._api('kernels', 'POST', json={'name': 'python3', 'path': path})
+        check(isinstance(row, dict) and isinstance(row.get('id'), str)
+              and row.get('name', 'python3') == 'python3',
+              '新内核与请求不符，请人工核实', 'IDENTITY')
+        return row
+
+    def new_session(self, job_id, resume=False, saved_kernel=''):
         path = 'flow-' + identifier(job_id) + '.ipynb'
+        if self.colab:
+            if resume:
+                kernels = self._api('kernels')
+                check(isinstance(kernels, list), '内核清单无效，请人工核实', 'PROTOCOL')
+                if saved_kernel:
+                    rows = [k for k in kernels if isinstance(k, dict) and k.get('id') == saved_kernel]
+                    check(len(rows) == 1, '未找到唯一的原内核，请人工核实', 'UNVERIFIED')
+                    row = rows[0]
+                else:
+                    check(not kernels, '发现未登记的内核，无法确认原会话，请人工核实', 'UNVERIFIED')
+                    row = self._create_colab_kernel(path)
+            else:
+                row = self._create_colab_kernel(path)
+            kid = identifier(row['id'])
+            return dict(sessionId='colab-' + kid, kernelId=kid, status='connected', path=path,
+                        identity=self.connection.identity)
         if resume:
             rows = [s for s in self._api('sessions') if s.get('path') == path]
             check(len(rows) == 1, '未找到唯一的原会话，请人工核实', 'UNVERIFIED')
@@ -75,6 +104,11 @@ class Jupyter:
     def verify(self, session, exclusive=False):
         check(session['identity'] == self.connection.identity, '连接目标已变化', 'IDENTITY')
         sid, kid = identifier(session['sessionId']), identifier(session['kernelId'])
+        if self.colab:
+            row = self._api('kernels/' + kid)
+            check(isinstance(row, dict) and row.get('id') == kid
+                  and row.get('name', 'python3') == 'python3', '原内核已变化，请人工核实', 'IDENTITY')
+            return row
         row = self._api('sessions/' + sid)
         check(row['id'] == sid and row['path'] == session['path'] and row['kernel']['id'] == kid
               and row['kernel']['name'] == 'python3', '原会话已变更，请人工核实', 'IDENTITY')
@@ -87,6 +121,20 @@ class Jupyter:
 
     def ready(self, session, task, reconnect=False):
         kernel = self.verify(session, exclusive=True)
+        if self.colab:
+            # Colab's runtime proxy can keep "connections": 1 after a channel closes;
+            # each plugin session owns a unique kernel id, so rely on execution_state.
+            if reconnect or kernel.get('execution_state') == 'starting':
+                with self.channel(session, str(uuid4())):
+                    for _ in range(20):
+                        task.check_open()
+                        kernel = self.verify(session, exclusive=True)
+                        if kernel.get('execution_state') != 'starting':
+                            break
+                        task.wait(0.5)
+            if 'execution_state' in kernel:
+                check(kernel.get('execution_state') == 'idle', '新内核未就绪，请对账', 'UNVERIFIED')
+            return
         check(kernel.get('connections') == 0, '该内核正在使用中', 'BUSY')
         if reconnect or kernel.get('execution_state') == 'starting':
             # Jupyter Server completes kernel_info negotiation on the first channel.
@@ -101,6 +149,22 @@ class Jupyter:
         check(kernel.get('execution_state') == 'idle', '新内核未就绪，请对账', 'UNVERIFIED')
 
     def disconnect(self, session, verify_only=False):
+        kid = identifier(session['kernelId'])
+        if self.colab:
+            try:
+                kernel = self.verify(session, exclusive=True)
+                if 'execution_state' in kernel:
+                    check(kernel.get('execution_state') == 'idle', '内核未空闲，不关闭会话', 'BUSY')
+                check(not verify_only, '原会话仍存在，未重复删除', 'UNVERIFIED')
+                self._api('kernels/' + kid, 'DELETE')
+            except HttpError as exc:
+                if exc.status != 404:
+                    raise
+            kernels = self._api('kernels')
+            check(isinstance(kernels, list)
+                  and not any(isinstance(k, dict) and k.get('id') == kid for k in kernels),
+                  '内核关闭待回查', 'UNVERIFIED')
+            return
         try:
             kernel = self.verify(session, exclusive=True)
             check(kernel.get('connections') == 0 and kernel.get('execution_state') == 'idle',
@@ -115,23 +179,36 @@ class Jupyter:
               '会话或内核关闭待回查', 'UNVERIFIED')
 
     def vacant(self):
+        if self.colab:
+            kernels = self._api('kernels')
+            check(kernels == [], '实例仍有内核占用或无法确认空闲，请人工核实', 'BUSY')
+            return
         # No reliable occupancy evidence means no automatic release.
         for endpoint in ('sessions', 'kernels', 'terminals'):
             check(self._api(endpoint) == [], '实例仍有占用或无法确认空闲，请人工核实', 'BUSY')
 
     def interrupt(self, session):
         kernel = self.verify(session, exclusive=True)
-        check(kernel.get('connections') == 1 and kernel['execution_state'] == 'busy',
+        if self.colab:
+            if 'execution_state' in kernel:
+                check(kernel.get('execution_state') == 'busy', '无法核实内核活动，未中断', 'BUSY')
+            self._api('kernels/' + identifier(session['kernelId']) + '/interrupt', 'POST')
+            return
+        check(kernel.get('connections') == 1 and kernel.get('execution_state') == 'busy',
               '无法核实独占内核活动，未中断', 'BUSY')
         self._api('kernels/' + session['kernelId'] + '/interrupt', 'POST')
 
     def channel(self, session, channel_id):
         from websockets.sync.client import connect
         address = self.connection.url.replace('http', 'ws', 1)
-        address += '/api/kernels/' + identifier(session['kernelId']) + '/channels?session_id=' + channel_id
-        return connect(address, additional_headers=self.connection.headers, proxy=None,
-                       ping_interval=None, open_timeout=8, close_timeout=1, max_size=4 << 20,
-                       logger=logging.Logger('flow.kernel', level=logging.CRITICAL + 1))
+        address += '/api/kernels/' + identifier(session['kernelId']) + '/channels'
+        params = {'session_id': channel_id}
+        if self.colab:
+            params['token'] = self.connection.token
+            params['colab-runtime-proxy-token'] = self.connection.token
+        return connect(address + '?' + urlencode(params), additional_headers=self.connection.headers,
+                       proxy=None, ping_interval=None, open_timeout=8, close_timeout=1,
+                       max_size=4 << 20, logger=logging.Logger('flow.kernel', level=logging.CRITICAL + 1))
 
 
 def _message(code, channel_id, message_id):
@@ -162,15 +239,25 @@ def execute(task, session, connect, code):
             api = Jupyter(connect())
             kernel = api.verify(session, exclusive=True)
             if not sent:
-                check(kernel.get('connections') == 0 and kernel['execution_state'] == 'idle',
-                      '内核还未就绪或有其他连接，请稍后重试', 'BUSY')
-            elif kernel.get('connections', 0) > 0:
+                if api.colab:
+                    if 'execution_state' in kernel:
+                        check(kernel.get('execution_state') == 'idle',
+                              '内核还未就绪，请稍后重试', 'BUSY')
+                else:
+                    check(kernel.get('connections') == 0 and kernel.get('execution_state') == 'idle',
+                          '内核还未就绪或有其他连接，请稍后重试', 'BUSY')
+            elif not api.colab and kernel.get('connections', 0) > 0:
                 raise CloudError('BUSY', '原内核有其他连接，已暂停')
             with api.channel(session, channel_id) as ws:
                 if not sent:
                     kernel = api.verify(session, exclusive=True)
-                    check(kernel.get('connections') == 1 and kernel['execution_state'] == 'idle',
-                          '内核已被占用，不派发代码', 'BUSY')
+                    if api.colab:
+                        if 'execution_state' in kernel:
+                            check(kernel.get('execution_state') == 'idle',
+                                  '内核尚未空闲，不派发代码', 'BUSY')
+                    else:
+                        check(kernel.get('connections') == 1 and kernel.get('execution_state') == 'idle',
+                              '内核已被占用，不派发代码', 'BUSY')
                     task.dispatch(msgId=msg_id, channelId=channel_id)
                     sent = True
                     ws.send(_message(code, channel_id, msg_id))
@@ -194,7 +281,7 @@ def execute(task, session, connect, code):
                     except TimeoutError:
                         if time.monotonic() - last_event > 30:
                             current = api.verify(session)
-                            check(current['execution_state'] == 'busy' and not idle,
+                            check(current.get('execution_state') == 'busy' and not idle,
                                   '连接恢复后缺少原执行回执，不重放代码', 'UNVERIFIED')
                             task.patch(message='原内核仍在执行，等待匹配的回执')
                             last_event = time.monotonic()

@@ -1,9 +1,11 @@
-"""Account-bound runtime receipts, operation tracking and verified release."""
+"""Account-bound runtime receipts, tunnel assignment tracking and verified release."""
 
-from .colab import Colab, allocation, operation_name
+import os
+
+from .colab import Colab, spec, specs_from_usage
 from .journal import now
 from .jupyter import Jupyter, Local, execute
-from .transport import CloudError, check
+from .transport import CloudError, HttpError, check, digest
 
 
 def resources(db, account):
@@ -33,129 +35,181 @@ def runtime_fields(row):
 
 
 def owned(row):
-    return bool(row.get('receipt') and row.get('identity') and not row.get('lost'))
+    return bool(row.get('createJob') and row.get('receipt') and row.get('identity') and not row.get('lost'))
+
+
+def find_created_row(db, account, job_id):
+    for row in resources(db, account).values():
+        if row.get('createJob') == job_id:
+            return row
+    return None
+
+
+def _assign_rejection(spec_value, status):
+    if status == 412:
+        return CloudError('REJECTED', '无法分配（HTTP 412）：活动会话过多，或达到临时用量/容量限制；请释放已有实例或稍后重试')
+    if status == 400:
+        if spec_value['accelerator'] != 'NONE':
+            return CloudError('REJECTED', f"Colab 后端拒绝了加速器 {spec_value['accelerator']}（HTTP 400）：账号可能没有该硬件的订阅资格或配额；请重新同步规格或改用其他硬件")
+        return CloudError('REJECTED', 'Colab 后端拒绝了实例申请（HTTP 400）；请重新同步规格后重试')
+    if status in (401, 403):
+        return CloudError('REJECTED', f'Colab 授权失效或无权访问（HTTP {status}）；请撤销当前账号后重新授权')
+    if status == 429:
+        return CloudError('REJECTED', '请求过于频繁（HTTP 429），请稍后重试')
+    if status in (502, 503, 504):
+        return CloudError('UNVERIFIED', 'Colab 分配请求暂未确认（HTTP 5xx）：首次或新开通账号可能需先在浏览器打开 https://colab.research.google.com/ 接受 Colab 条款；也可能是容量临时不足。请刷新核实后对账，不会盲目重复申请')
+    return CloudError('REJECTED', f'Colab 返回 HTTP {status}，请刷新状态后重试')
 
 
 def refresh(task, client):
     account, db = client.account, task.db
-    sub, specs = client.subscription(), client.offers()
-    actual = client.runtimes() if account['scope'] == 'full' else None
-    check(len(specs) <= 256 and (actual is None or len(actual) <= 128), '资源清单过大', 'PROTOCOL')
+    usage = client.usage()
+    catalog = specs_from_usage(usage)
+    actual = client.assignments()
+    check(len(catalog) <= 256 and len(actual) <= 128, '资源清单过大', 'PROTOCOL')
     task.check_open()
+    stored = dict(cuBalance=usage['cuBalance'], cuRate=usage['cuRate'],
+                  assignmentsCount=usage['assignmentsCount'])
     with db.transaction():
-        db.set('subscription:' + account['id'], sub)
-        db.set('specs:' + account['id'], specs)
+        db.set('subscription:' + account['id'], stored)
+        db.set('specs:' + account['id'], catalog)
         db.set('refreshedAt:' + account['id'], now())
-        if actual is not None:
-            previous = resources(db, account)
-            rows = {}
-            for item in actual:
-                rid = item['runtimeId']
-                old = previous.get(rid)
-                if old and old.get('createJob'):
-                    if runtime_fields(old) != item or old.get('releasedAt'):
-                        old.update(lost=True, status='identityChanged', releaseStatus='manualRequired')
-                    rows[rid] = old
+        previous = resources(db, account)
+        rows = {}
+        for item in actual:
+            rid = item['runtimeId']
+            item_spec = item['spec']
+            old = previous.get(rid)
+            if old and old.get('createJob'):
+                expected = dict(runtimeId=rid, spec=item_spec, version='')
+                if (runtime_fields(old) != expected or old.get('releasedAt') or old.get('lost')
+                        or old.get('identity') != digest([rid, item_spec])):
+                    old.update(lost=True, status='identityChanged', releaseStatus='manualRequired')
                 else:
-                    rows[rid] = dict(item, status='available', releaseStatus='borrowed')
-            for rid, old in previous.items():
-                if rid not in rows and old.get('createJob') and not old.get('releasedAt'):
-                    if old.get('receipt'):
-                        old.update(lost=True, status='missing', releaseStatus='unverified')
-                    rows[rid] = old
-            db.set('runtimes:' + account['id'], rows)
-    return 'succeeded', '已刷新 Colab 订阅、规格资格及实例清单'
+                    old['verifiedAt'] = now()
+                rows[rid] = old
+            else:
+                rows[rid] = dict(runtimeId=rid, spec=item_spec, version='',
+                                 status='available', releaseStatus='borrowed', verifiedAt=now())
+        for rid, old in previous.items():
+            if rid in rows:
+                continue
+            if old.get('createJob') and not old.get('releasedAt'):
+                if old.get('receipt'):
+                    old.update(lost=True, status='missing', releaseStatus='unverified')
+                rows[rid] = old
+        db.set('runtimes:' + account['id'], rows)
+    return 'succeeded', '已刷新 Colab 用量、规格资格及实例清单'
 
 
-def _operation(task, client):
+def _allocate(task, client):
     job = task.job
-    name, op = job.get('operation'), None
-    if not name:
-        if job.get('submitted'):
-            # Never POST a forgotten request on recovery: the idempotency window is not guaranteed.
-            name = client.find_request(job['requestId'])
-        else:
-            client.eligible(job)
-            task.dispatch(message='申请已派发，等待操作回执')
-            try:
-                op = client.create(job)
-            except CloudError as exc:
-                if exc.code != 'NETWORK':
-                    raise
-                task.wait(2)
-                check(not task.cancelled() and not task.expired() and now() - job['createdAt'] < 30000,
-                      '申请回执待核实；已阻止重复派发', 'UNVERIFIED')
-                op = client.create(job)  # exact same UUIDv4 and runtimeId, once
-            name = operation_name(op.get('name'))
-        task.patch(operation=name, message='已取得操作标识，正在跟踪申请；取消后仍核实迟到回执')
-    failures = 0
-    interval = 1
-    while not op or op.get('done') is not True:
+    spec_value = spec(job['spec'])
+    nbh = job['nbh']
+    try:
+        retries = int(os.environ.get('COLAB_CLI_ASSIGN_RETRIES', '3') or '3')
+    except ValueError:
+        retries = 3
+    try:
+        backoff = float(os.environ.get('COLAB_CLI_RETRY_BACKOFF', '10') or '10')
+    except ValueError:
+        backoff = 10.0
+    retries = max(0, min(10, retries))
+    backoff = max(0.0, min(120.0, backoff))
+    attempts = 0
+    while True:
         task.check_open()
-        if op:
-            task.wait(interval)
-            interval = min(30, interval * 2)
+        job = task.db.job(task.job['jobId'])
+        if (task.cancelled() or task.expired()) and not job.get('submitted'):
+            raise CloudError('CANCELLED', '已取消或超时，未派发')
         try:
-            op = client.operation(name)
-            check(op.get('name') == name, '操作标识不一致', 'IDENTITY')
-            failures = 0
+            state, payload = client.begin_assign(nbh, spec_value)
+        except HttpError as exc:
+            if exc.status in (502, 503, 504) or (job.get('submitted') and exc.status in (401, 403)):
+                error = _assign_rejection(spec_value, exc.status)
+                if job.get('submitted'):
+                    raise CloudError('UNVERIFIED', str(error)) from None
+                raise error from None
+            raise _assign_rejection(spec_value, exc.status) from None
         except CloudError as exc:
-            if exc.code not in ('NETWORK', 'HTTP_429', 'HTTP_500', 'HTTP_503', 'HTTP_504') or failures >= 5:
+            if exc.code == 'NETWORK':
+                message = '连接 Colab 分配接口失败或超时；请稍后重试或刷新核实'
+                if job.get('submitted'):
+                    raise CloudError('UNVERIFIED', message) from None
+                raise CloudError('REJECTED', message) from None
+            raise
+        if state == 'allocated':
+            return payload
+        xsrf = payload
+        if task.cancelled() or task.expired():
+            if job.get('submitted'):
+                raise CloudError('UNVERIFIED', '已派发的实例申请结果待核实，请刷新或对账')
+            raise CloudError('CANCELLED', '已取消或超时，未派发')
+        if not job.get('submitted'):
+            task.dispatch(message='已向 Colab 提交实例申请，等待分配')
+        try:
+            return client.post_assign(nbh, spec_value, xsrf)
+        except HttpError as exc:
+            if exc.status not in (502, 503, 504):
+                raise _assign_rejection(spec_value, exc.status) from None
+            transient = _assign_rejection(spec_value, exc.status)
+        except CloudError as exc:
+            if exc.code != 'NETWORK':
                 raise
-            task.wait(2 ** failures)
-            failures += 1
-    return op
+            transient = CloudError('UNVERIFIED', '连接 Colab 分配接口失败或超时；结果待核实，请刷新核实后对账，不会盲目重复申请')
+        attempts += 1
+        if attempts > retries:
+            raise transient
+        task.wait(backoff * (2 ** (attempts - 1)))
+        if task.cancelled() or task.expired():
+            raise CloudError('UNVERIFIED', '取消或超时后原实例申请结果待核实，请刷新核实后对账')
 
 
 def create(task, client):
     job, db = task.job, task.db
-    rid = job['runtimeId']
-    op = _operation(task, client)
-    if 'error' in op:
-        code = op['error'].get('code')
-        if code == 6:
-            raise CloudError('UNVERIFIED', '实例名已存在，未取得本次创建成功回执，不能接管')
-        if code == 9:
-            return 'failed', 'Colab 拒绝创建（FAILED_PRECONDITION）：可能账号无该规格的订阅资格或配额、并发会话已达上限，或当前容量不足；请核对订阅后重试'
-        if code == 7:
-            return 'failed', '账号无权创建该实例（PERMISSION_DENIED）；请确认该 Google 账号的 Colab 订阅与授权'
-        if code == 3:
-            return 'failed', 'Colab 判定规格参数无效（INVALID_ARGUMENT）；请刷新规格资格后重新选择'
-        return 'failed', '申请未成功，请检查 Colab 订阅资格、配额和可用库存'
-    actual = allocation(op['response'])
-    check(actual['runtimeId'] == rid and actual['spec'] == job['spec'],
-          '实际实例或规格与申请不符，请人工核实', 'IDENTITY')
-    row = resources(db, client.account)[rid]
-    check(not row.get('lost') and row['createJob'] == job['jobId'], '原实例身份待核实', 'IDENTITY')
-    row.update(actual, receipt=task.job['operation'], status='allocated')
+    assignment = _allocate(task, client)
+    rid = assignment['runtimeId']
+    spec_value = assignment['spec']
+    identity = digest([rid, spec_value])
+    row = resources(db, client.account).get(job.get('runtimeId'))
+    if not row or row.get('createJob') != job['jobId']:
+        row = find_created_row(db, client.account, job['jobId'])
+    check(row and row.get('createJob') == job['jobId'], '找不到原实例申请记录', 'IDENTITY')
+    old_key = row['runtimeId']
     with db.transaction():
-        save_runtime(db, client.account, row)
-    conn = client.connect(rid, row.get('identity'))
-    check(conn.runtime == actual, '实例版本或规格已变化', 'IDENTITY')
-    receipt_url = op['response'].get('connectionInfo', {}).get('url', '').rstrip('/')
-    check((not receipt_url or receipt_url == conn.url) and (receipt_url or row.get('identity')
-          or not job.get('submitted')), '无法核实原回执与当前连接的关系', 'IDENTITY')
-    row.update(identity=conn.identity, verifiedAt=now())
-    with db.transaction():
-        save_runtime(db, client.account, row)
-    if not (task.cancelled() or task.expired()):
-        Jupyter(conn).python()
-    with db.transaction():
-        row.update(status='allocated' if task.cancelled() or task.expired() else 'ready')
-        save_runtime(db, client.account, row)
+        rows = resources(db, client.account)
+        if old_key != rid:
+            rows.pop(old_key, None)
+        row.update(runtimeId=rid, endpoint=rid, spec=spec_value, version='', status='ready',
+                   receipt=rid, identity=identity, verifiedAt=now())
+        rows[rid] = row
+        db.set('runtimes:' + client.account['id'], rows)
+        db.patch(job['jobId'], runtimeId=rid, message='实例已分配，可连接独立内核会话')
+    task.job = db.job(job['jobId'])
     if task.cancelled() or task.expired():
-        return 'cancelled', '取消或超时后申请仍成功，实例已登记，请查看释放状态'
-    return 'succeeded', '创建回执、实际规格及 python3 内核规格已核实，请连接独立会话'
+        return 'cancelled', '取消或超时后申请已成功，实例已登记，请查看释放状态'
+    return 'succeeded', '已取得 Colab 分配回执，可连接独立内核会话'
 
 
 def release(task, client):
     job, db = task.job, task.db
     rid = job['runtimeId']
-    row = resources(db, client.account)[rid]
-    check(row.get('receipt') and row.get('identity') == job['identity'], '缺少原创建证据', 'IDENTITY')
+    row = resources(db, client.account).get(rid)
+    check(row and row.get('createJob') and row.get('identity') == job['identity'],
+          '缺少原创建证据', 'IDENTITY')
     if not job.get('submitted'):
         check(owned(row), '实例身份已变化，不释放', 'IDENTITY')
-        api = Jupyter(client.connect(rid, row['identity']))
+        try:
+            conn = client.connection_for(rid, row['identity'])
+        except CloudError as exc:
+            if exc.code == 'NOT_FOUND':
+                with db.transaction():
+                    row.update(status='released', releaseStatus='released', releasedAt=now(), lost=True)
+                    save_runtime(db, client.account, row)
+                return 'succeeded', '实例已不在 Colab 分配清单中，已按释放核实'
+            raise
+        check(conn.spec == row['spec'], '目标实例规格与已确认版本不符', 'IDENTITY')
+        api = Jupyter(conn)
         active = [s for s in sessions(db, client.account).values() if s['runtimeId'] == rid]
         if job.get('automatic') and len(active) == 1 and active[0]['sessionId'] == job.get('sessionId'):
             task.check_open()
@@ -167,9 +221,12 @@ def release(task, client):
         api.vacant()
         task.dispatch(message='仅释放已核实空闲的自建实例，等待回查')
         try:
-            client.delete(rid)
+            client.unassign(rid)
+        except HttpError as exc:
+            if exc.status != 404:
+                raise
         except CloudError as exc:
-            if exc.code not in ('HTTP_404', 'NETWORK'):
+            if exc.code != 'NETWORK':
                 raise
     for delay in (0, 2, 4, 8):
         task.wait(delay)
@@ -177,8 +234,8 @@ def release(task, client):
             with db.transaction():
                 row.update(status='released', releaseStatus='released', releasedAt=now(), lost=True)
                 save_runtime(db, client.account, row)
-            return 'succeeded', '已通过实例查询及列表回查确认释放'
-    raise CloudError('UNVERIFIED', '释放未核实，请对账；不会重复删除')
+            return 'succeeded', '已通过 Colab 分配清单回查确认释放'
+    raise CloudError('UNVERIFIED', '释放结果未核实，请刷新或对账；不会重复删除')
 
 
 def notebook(task, oauth, account, params):
@@ -193,8 +250,8 @@ def notebook(task, oauth, account, params):
             check(conn.identity == task.job['identity'], '本机连接目标已变更', 'IDENTITY')
         else:
             check(row and not row.get('lost'), '原实例已回收或身份变化，请重新核实', 'IDENTITY')
-            conn = Colab(oauth, account).connect(rid, task.job.get('identity'))
-            check(conn.runtime == runtime_fields(row), '目标实例与已确认版本不符', 'IDENTITY')
+            conn = Colab(oauth, account).connection_for(rid, task.job.get('identity'))
+            check(conn.spec == row['spec'], '目标实例与已确认规格不符', 'IDENTITY')
         return conn
 
     if action == 'jupyterConnect':
@@ -202,14 +259,15 @@ def notebook(task, oauth, account, params):
         if not job.get('submitted'):
             api.python()
             task.dispatch(identity=api.connection.identity)
-        session = api.new_session(job['jobId'], resume=job.get('submitted', False))
+        session = api.new_session(job['jobId'], resume=job.get('submitted', False),
+                                  saved_kernel=job.get('kernelId') or '')
         session.update(runtimeId=rid, owner=job['owner'], status='starting')
         sid = session['sessionId']
         with db.transaction():
             prior = db.get('sessions', {}).get(sid)
-            check(not prior or prior == session, '会话身份冲突，请人工核查', 'IDENTITY')
+            check(not prior or prior == session, '会话身份冲突，请人工核实', 'IDENTITY')
             update(db, 'sessions', sid, session)
-            db.patch(job['jobId'], sessionId=sid)
+            db.patch(job['jobId'], sessionId=sid, kernelId=session['kernelId'])
         api.ready(session, task)
         if task.cancelled() or task.expired():
             api.disconnect(session)
@@ -218,7 +276,10 @@ def notebook(task, oauth, account, params):
             return 'cancelled', '申请已取消，本次会话已断开'
     else:
         sid = job['sessionId']
-        session = sessions(db, account)[sid]
+        session = sessions(db, account).get(sid)
+        if session is None and action == 'jupyterDisconnect' and job.get('submitted'):
+            return 'succeeded', '原会话已断开，核对通过'
+        check(session, '会话不存在或不属于该账号', 'NOT_FOUND')
         check(session['identity'] == job['identity'], '会话目标已变化', 'IDENTITY')
         if action == 'jupyterExecute':
             return execute(task, session, connect, params.get('code'))

@@ -1,135 +1,311 @@
-"""Colab v1beta resources and v1 long-running operations. Distinguish offers, allocations and durable ownership evidence."""
+"""Google Colab tunnel API (same session backend as google-colab-cli).
 
+Uses colab.research.google.com/tun/m endpoints with the public google-colab-cli
+OAuth client. The Public REST API (colaboratory.googleapis.com) rejects this
+client with SERVICE_DISABLED/quota-project 403, so the tunnel API is the proven
+subscription path for google-colab-cli.
+"""
+
+import math
+import os
 import re
-from datetime import datetime, timezone
-from urllib.parse import urlsplit
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, urlsplit
 
-from .transport import HttpError, check, digest, http, identifier, receive
+from .transport import CloudError, HttpError, check, digest, http, identifier, receive
 
-BASE = 'https://colaboratory.googleapis.com/'
+BASE = 'https://colab.research.google.com'
+TUN = '/tun/m'
+
+ALLOWED_ACCEL = {
+    'NONE': 'VARIANT_CPU',
+    'T4': 'VARIANT_GPU', 'L4': 'VARIANT_GPU', 'G4': 'VARIANT_GPU',
+    'A100': 'VARIANT_GPU', 'H100': 'VARIANT_GPU',
+    'V5E1': 'VARIANT_TPU', 'V6E1': 'VARIANT_TPU',
+}
+VARIANT_PARAM = {'VARIANT_CPU': 'DEFAULT', 'VARIANT_GPU': 'GPU', 'VARIANT_TPU': 'TPU'}
+VARIANT_INT = {0: 'VARIANT_CPU', 1: 'VARIANT_GPU', 2: 'VARIANT_TPU'}
+SHAPE_INT = {0: 'SHAPE_STANDARD', 1: 'SHAPE_HIGHMEM'}
+HIGH_MEM = {'NONE', 'T4', 'A100'}
+GPU_ORDER = ('T4', 'L4', 'G4', 'A100', 'H100')
+TPU_ORDER = ('V5E1', 'V6E1')
+XSSI = ")]}'\n"
+
+
+def uuid_to_web_safe_base64(value):
+    text = str(value)
+    return text.replace('-', '_') + '.' * (44 - len(text))
+
+
+def notebook_hash():
+    return uuid_to_web_safe_base64(uuid.uuid4())
 
 
 def spec(value):
-    check(isinstance(value, dict) and set(value) == {'variant', 'accelerator', 'shape'}
-          and value['variant'] in ('VARIANT_CPU', 'VARIANT_GPU', 'VARIANT_TPU')
-          and value['shape'] in ('SHAPE_STANDARD', 'SHAPE_HIGHMEM')
-          and isinstance(value['accelerator'], str)
-          and re.fullmatch(r'[A-Za-z0-9._ -]{1,64}', value['accelerator']), '不支持的 Colab 规格')
+    check(isinstance(value, dict) and set(value) == {'variant', 'accelerator', 'shape'},
+          '不支持的 Colab 规格')
+    variant, accelerator, shape = value['variant'], value['accelerator'], value['shape']
+    check(isinstance(accelerator, str) and accelerator in ALLOWED_ACCEL,
+          '不支持的 Colab 加速器')
+    check(variant == ALLOWED_ACCEL[accelerator], 'Colab 规格的变体与加速器不匹配')
+    check(shape in ('SHAPE_STANDARD', 'SHAPE_HIGHMEM'), '不支持的 Colab 内存规格')
+    check(shape != 'SHAPE_HIGHMEM' or accelerator in HIGH_MEM,
+          '该加速器不支持高内存规格')
     return value
 
 
-def allocation(raw):
-    name = raw.get('name', '')
-    check(name.startswith('runtimes/'), '实例标识不完整', 'PROTOCOL')
-    rid = identifier(name.split('/', 1)[1])
-    check(rid != 'local', '实例标识与自管环境冲突', 'PROTOCOL')
-    version = raw.get('version', '')
-    check(re.fullmatch(r'[a-zA-Z0-9_.-]{0,64}', version), '镜像版本无效', 'PROTOCOL')
-    return dict(runtimeId=rid, spec=spec(raw['runtimeSpec']), version=version)
+def _spec_from_parts(variant, accelerator, shape):
+    if isinstance(variant, bool):
+        raise CloudError('PROTOCOL', 'Colab 实例变体无效')
+    if isinstance(variant, int):
+        mapped_variant = VARIANT_INT.get(variant)
+    elif isinstance(variant, str):
+        mapped_variant = {'DEFAULT': 'VARIANT_CPU', 'GPU': 'VARIANT_GPU', 'TPU': 'VARIANT_TPU',
+                          'VARIANT_CPU': 'VARIANT_CPU', 'VARIANT_GPU': 'VARIANT_GPU',
+                          'VARIANT_TPU': 'VARIANT_TPU'}.get(variant.upper())
+    else:
+        mapped_variant = None
+    check(mapped_variant, 'Colab 实例变体无效', 'PROTOCOL')
+    check(isinstance(accelerator, str), 'Colab 实例加速器无效', 'PROTOCOL')
+    mapped_acc = accelerator.upper()
+    if isinstance(shape, bool):
+        raise CloudError('PROTOCOL', 'Colab 实例内存规格无效')
+    if isinstance(shape, int):
+        mapped_shape = SHAPE_INT.get(shape)
+    elif isinstance(shape, str):
+        mapped_shape = {'STANDARD': 'SHAPE_STANDARD', 'HIGH_RAM': 'SHAPE_HIGHMEM',
+                        'HIGHMEM': 'SHAPE_HIGHMEM', 'SHAPE_STANDARD': 'SHAPE_STANDARD',
+                        'SHAPE_HIGHMEM': 'SHAPE_HIGHMEM'}.get(shape.upper())
+    else:
+        mapped_shape = None
+    check(mapped_shape, 'Colab 实例内存规格无效', 'PROTOCOL')
+    result = dict(variant=mapped_variant, accelerator=mapped_acc, shape=mapped_shape)
+    try:
+        return spec(result)
+    except CloudError:
+        raise CloudError('PROTOCOL', 'Colab 返回的实例规格无效') from None
 
 
-def operation_name(value):
-    check(isinstance(value, str) and value.startswith('operations/') and len(value) <= 2048
-          and all(part not in ('.', '..') and re.fullmatch(r'[a-zA-Z0-9_.~-]{1,255}', part)
-                  for part in value.split('/')[1:]),
-          '缺少可核实的操作标识', 'PROTOCOL')
+def _number(raw, field):
+    value = raw.get(field)
+    check(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value),
+          'Colab 用量响应无效', 'PROTOCOL')
     return value
+
+
+def _proxy_info(raw):
+    check(isinstance(raw, dict), 'Colab 连接信息无效', 'PROTOCOL')
+    token = raw.get('token')
+    check(isinstance(token, str) and 1 <= len(token) <= 4096
+          and all(c.isprintable() and not c.isspace() for c in token),
+          'Colab 运行时凭据无效', 'PROTOCOL')
+    seconds = raw.get('tokenExpiresInSeconds')
+    check(isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+          and math.isfinite(seconds) and 0 < seconds <= 86400 * 7,
+          'Colab 运行时凭据有效期无效', 'PROTOCOL')
+    url = raw.get('url')
+    check(isinstance(url, str) and 1 <= len(url) <= 2048 and '\\' not in url,
+          '无效的 Colab 连接地址', 'PROTOCOL')
+    parts = urlsplit(url)
+    loopback = parts.hostname in ('127.0.0.1', 'localhost') and parts.port is not None
+    check(parts.scheme == 'https' or (parts.scheme == 'http' and loopback),
+          '无效的 Colab 连接地址', 'PROTOCOL')
+    check(parts.hostname and not parts.username and not parts.password
+          and not parts.fragment and not parts.query
+          and (parts.port in (None, 443) if parts.scheme == 'https' else True),
+          '无效的 Colab 连接地址', 'PROTOCOL')
+    return dict(token=token, url=url.rstrip('/'),
+                expiry=datetime.now(timezone.utc) + timedelta(seconds=float(seconds)))
 
 
 class Connection:
-    """Short-lived, in memory only. Not part of any UI or database DTO."""
+    """Short-lived runtime proxy connection. Not part of any UI or database DTO."""
 
-    def __init__(self, raw):
-        self.runtime = allocation(raw)
-        info = raw['connectionInfo']
-        parts = urlsplit(info['url'])
-        check(parts.scheme == 'https' and parts.hostname and not parts.username
-              and not parts.password and not parts.fragment and not parts.query
-              and parts.port in (None, 443) and '\\' not in info['url'],
-              '无效的 Colab 连接地址', 'PROTOCOL')
-        # Only accept connectionInfo directly from the authenticated API response.
-        self.url = info['url'].rstrip('/')
-        self.identity = digest([self.runtime, self.url])
-        self.headers = {'X-Colab-Runtime-Proxy-Token': info['token']}
-        stamp = re.sub(r'(\.\d{6})\d+', r'\1', info['expireTime'])
-        self.expiry = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-        check(info['token'] and not self.expiring(5), '连接凭据已过期', 'EXPIRED')
+    kind = 'colab'
+
+    def __init__(self, endpoint, spec_value, proxy_info):
+        self.endpoint = identifier(endpoint)
+        self.spec = spec(spec_value)
+        self.runtime = dict(runtimeId=self.endpoint, spec=self.spec, version='')
+        self.identity = digest([self.endpoint, self.spec])
+        self.url = proxy_info['url']
+        self.token = proxy_info['token']
+        self.headers = {
+            'X-Colab-Client-Agent': 'colab-cli',
+            'X-Colab-Runtime-Proxy-Token': self.token,
+            'Authorization': 'Bearer ' + self.token,
+        }
+        self.expiry = proxy_info['expiry']
 
     def expiring(self, seconds=60):
         return (self.expiry - datetime.now(timezone.utc)).total_seconds() <= seconds
 
 
+def specs_from_usage(usage):
+    """Build the selectable catalog from /tun/m/ccu-info eligibility lists."""
+    gpus = usage.get('gpus')
+    tpus = usage.get('tpus')
+    if gpus is None:
+        gpus = list(GPU_ORDER)
+    if tpus is None:
+        tpus = list(TPU_ORDER)
+    specs = [
+        dict(key=dict(variant='VARIANT_CPU', accelerator='NONE', shape='SHAPE_STANDARD'), eligible=True),
+        dict(key=dict(variant='VARIANT_CPU', accelerator='NONE', shape='SHAPE_HIGHMEM'), eligible=True),
+    ]
+    for acc in GPU_ORDER:
+        if acc in gpus:
+            specs.append(dict(key=dict(variant='VARIANT_GPU', accelerator=acc, shape='SHAPE_STANDARD'), eligible=True))
+            if acc in HIGH_MEM:
+                specs.append(dict(key=dict(variant='VARIANT_GPU', accelerator=acc, shape='SHAPE_HIGHMEM'), eligible=True))
+    for acc in TPU_ORDER:
+        if acc in tpus:
+            specs.append(dict(key=dict(variant='VARIANT_TPU', accelerator=acc, shape='SHAPE_STANDARD'), eligible=True))
+    for item in specs:
+        spec(item['key'])
+    return specs
+
+
+def _assign_timeout():
+    raw = os.environ.get('COLAB_CLI_REQUEST_TIMEOUT', '')
+    try:
+        value = float(raw) if raw else 120.0
+    except ValueError:
+        value = 120.0
+    return (5, max(5.0, min(300.0, value)))
+
+
 class Colab:
     def __init__(self, oauth, account):
-        check(account, '请先在目标设备授权 Colab', 'REAUTHORIZE')
+        check(account, '请先授权 Google 账号', 'REAUTHORIZE')
         self.oauth = oauth
         self.account = account
 
-    def _call(self, path, method='GET', **kwargs):
-        if path not in ('subscription', 'runtimespecs') or method != 'GET':
-            check(self.account['scope'] == 'full', '此操作需要 Colab 管理授权', 'SCOPE')
+    def _request(self, method, path, *, params=None, headers=None, timeout=None, **kwargs):
+        url = BASE + '/' + path.lstrip('/')
+        query = dict(params or {})
+        query.setdefault('authuser', '0')
         with http() as session:
             for attempt in range(2):
                 token = self.oauth.token(self.account, force=bool(attempt))
+                request_headers = {
+                    'Accept': 'application/json',
+                    'X-Colab-Client-Agent': 'colab-cli',
+                    'Authorization': 'Bearer ' + token,
+                }
+                if headers:
+                    request_headers.update(headers)
                 try:
-                    version = 'v1/' if path == 'operations' or path.startswith('operations/') else 'v1beta/'
-                    return receive(session, method, BASE + version + path,
-                                   headers={'Authorization': 'Bearer ' + token}, **kwargs)
+                    return receive(session, method, url, headers=request_headers,
+                                   params=query, timeout=timeout or (5, 20), xssi=True, **kwargs)
                 except HttpError as exc:
-                    if method != 'GET' or attempt or exc.status != 401:
-                        raise
+                    if exc.status == 401 and not attempt:
+                        continue
+                    raise
 
-    def subscription(self):
-        tier = self._call('subscription').get('tier', 'SUBSCRIPTION_TIER_UNSPECIFIED')
-        check(re.fullmatch(r'SUBSCRIPTION_TIER_[A-Z_]{1,40}', tier), '订阅状态无效', 'PROTOCOL')
-        return dict(tier=tier, cuBalance=None, cuRate=None)
+    def usage(self):
+        raw = self._request('GET', TUN + '/ccu-info')
+        check(isinstance(raw, dict), 'Colab 用量响应无效', 'PROTOCOL')
+        balance = float(_number(raw, 'currentBalance'))
+        rate = float(_number(raw, 'consumptionRateHourly'))
+        count = _number(raw, 'assignmentsCount')
+        check(count >= 0 and float(count).is_integer(), 'Colab 用量响应无效', 'PROTOCOL')
+        def named(field, allowed):
+            values = raw.get(field)
+            if values is None:
+                return None
+            check(isinstance(values, list) and len(values) <= 32, 'Colab 资格清单无效', 'PROTOCOL')
+            result = []
+            for item in values:
+                check(isinstance(item, str) and item.upper() in allowed,
+                      'Colab 资格清单无效', 'PROTOCOL')
+                name = item.upper()
+                if name not in result:
+                    result.append(name)
+            return result
+        gpus = named('eligibleGpus', set(GPU_ORDER))
+        tpus = named('eligibleTpus', set(TPU_ORDER))
+        return dict(cuBalance=balance, cuRate=rate, assignmentsCount=int(count), gpus=gpus, tpus=tpus)
 
-    def offers(self):
-        return [dict(key=spec(item['key']), eligible=item.get('eligible') is True)
-                for item in self._call('runtimespecs').get('runtimeSpecs', [])]
+    def assignments(self):
+        raw = self._request('GET', TUN + '/assignments')
+        check(isinstance(raw, dict), 'Colab 分配清单响应无效', 'PROTOCOL')
+        rows = raw.get('assignments', [])
+        check(isinstance(rows, list) and len(rows) <= 128, 'Colab 分配清单响应无效', 'PROTOCOL')
+        result = []
+        for item in rows:
+            check(isinstance(item, dict), 'Colab 分配清单响应无效', 'PROTOCOL')
+            endpoint = identifier(item.get('endpoint'))
+            spec_value = _spec_from_parts(item.get('variant'), item.get('accelerator'),
+                                          item.get('machineShape'))
+            proxy = _proxy_info(item.get('runtimeProxyInfo'))
+            result.append(dict(runtimeId=endpoint, endpoint=endpoint, spec=spec_value, version='',
+                               connection=Connection(endpoint, spec_value, proxy)))
+        return result
 
-    def runtimes(self):
-        return [allocation(raw) for raw in self._call('runtimes').get('runtimes', [])]
+    def connection_for(self, endpoint, identity=None):
+        endpoint = identifier(endpoint)
+        for item in self.assignments():
+            if item['runtimeId'] == endpoint:
+                conn = item['connection']
+                check(not identity or identity == conn.identity,
+                      '实例身份已变化，已暂停；请人工核实', 'IDENTITY')
+                return conn
+        raise CloudError('NOT_FOUND', '实例未在 Colab 分配清单中找到，请刷新核实')
 
-    def eligible(self, job):
-        check(any(item['key'] == job['spec'] and item['eligible'] for item in self.offers()),
-              '规格资格已变更，请刷新后重新选择；资格不保证库存', 'INELIGIBLE')
+    def _assign_params(self, nbh, spec_value):
+        params = dict(nbh=nbh, variant=VARIANT_PARAM[spec_value['variant']],
+                      accelerator=spec_value['accelerator'])
+        if spec_value['shape'] == 'SHAPE_HIGHMEM':
+            params['shape'] = 'hm'
+        return params
 
-    def create(self, job):
-        return self._call('runtimes', 'POST', json={'runtimeSpec': job['spec']},
-                          params={'runtimeId': job['runtimeId'], 'requestId': job['requestId']})
+    def begin_assign(self, nbh, spec_value):
+        spec_value = spec(spec_value)
+        check(isinstance(nbh, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', nbh),
+              '实例申请标识无效')
+        raw = self._request('GET', TUN + '/assign', params=self._assign_params(nbh, spec_value),
+                            timeout=_assign_timeout())
+        check(isinstance(raw, dict), 'Colab 分配响应无效', 'PROTOCOL')
+        if 'endpoint' in raw or 'runtimeProxyInfo' in raw:
+            endpoint = identifier(raw.get('endpoint'))
+            proxy = _proxy_info(raw.get('runtimeProxyInfo'))
+            return 'allocated', dict(runtimeId=endpoint, endpoint=endpoint, spec=spec_value,
+                                     version='', connection=Connection(endpoint, spec_value, proxy))
+        token = raw.get('token')
+        check(isinstance(token, str) and 1 <= len(token) <= 4096, 'Colab 分配响应无效', 'PROTOCOL')
+        return 'pending', token
 
-    def find_request(self, request_id):
-        # Only a server-provided request binding, never a runtime name or list position.
-        params = {'pageSize': 100}
-        for _ in range(5):
-            result = self._call('operations', params=params)
-            for op in result.get('operations', []):
-                if op.get('metadata', {}).get('requestId') == request_id:
-                    return operation_name(op.get('name'))
-            if not result.get('nextPageToken'):
-                break
-            params['pageToken'] = result['nextPageToken']
-        check(False, '无法按原申请核实操作，请在 Colab 手动核实；不会重新申请', 'UNVERIFIED')
+    def post_assign(self, nbh, spec_value, xsrf):
+        spec_value = spec(spec_value)
+        check(isinstance(xsrf, str) and 1 <= len(xsrf) <= 4096, 'Colab 分配令牌无效', 'PROTOCOL')
+        raw = self._request('POST', TUN + '/assign', params=self._assign_params(nbh, spec_value),
+                            data=b'{}', headers={'X-Goog-Colab-Token': xsrf},
+                            timeout=_assign_timeout())
+        check(isinstance(raw, dict), 'Colab 分配响应无效', 'PROTOCOL')
+        endpoint = identifier(raw.get('endpoint'))
+        proxy = _proxy_info(raw.get('runtimeProxyInfo'))
+        accelerator = raw.get('accelerator')
+        variant = raw.get('variant')
+        check(isinstance(accelerator, str) and accelerator.upper() == spec_value['accelerator'],
+              'Colab 返回的加速器与申请不符，请人工核实', 'IDENTITY')
+        check((isinstance(variant, int) and not isinstance(variant, bool)
+               and VARIANT_INT.get(variant) == spec_value['variant']),
+              'Colab 返回的实例变体与申请不符，请人工核实', 'IDENTITY')
+        return dict(runtimeId=endpoint, endpoint=endpoint, spec=spec_value, version='',
+                    connection=Connection(endpoint, spec_value, proxy))
 
-    def operation(self, name):
-        return self._call(operation_name(name))
+    def unassign(self, endpoint):
+        endpoint = identifier(endpoint)
+        path = TUN + '/unassign/' + quote(endpoint, safe='')
+        raw = self._request('GET', path, timeout=(5, 30))
+        check(isinstance(raw, dict), 'Colab 释放响应无效', 'PROTOCOL')
+        xsrf = raw.get('token')
+        check(isinstance(xsrf, str) and 1 <= len(xsrf) <= 4096, 'Colab 释放令牌无效', 'PROTOCOL')
+        self._request('POST', path, data=b'{}', headers={'X-Goog-Colab-Token': xsrf},
+                      timeout=(5, 30))
 
-    def connect(self, runtime_id, identity=None):
-        connection = Connection(self._call('runtimes/' + identifier(runtime_id)))
-        check(connection.runtime['runtimeId'] == runtime_id and
-              (not identity or identity == connection.identity),
-              '实例身份已变化，已暂停；请人工核实', 'IDENTITY')
-        return connection
-
-    def released(self, runtime_id):
-        try:
-            self.connect(runtime_id)
-        except HttpError as exc:
-            if exc.status == 404:
-                return not any(row['runtimeId'] == runtime_id for row in self.runtimes())
-            raise
-        return False
-
-    def delete(self, runtime_id):
-        self._call('runtimes/' + identifier(runtime_id), 'DELETE', params={'allowMissing': 'true'})
+    def released(self, endpoint):
+        endpoint = identifier(endpoint)
+        return not any(item['runtimeId'] == endpoint for item in self.assignments())

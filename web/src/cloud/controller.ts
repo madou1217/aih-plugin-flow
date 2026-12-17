@@ -21,7 +21,7 @@ export type CloudStatus = {
   auth: Auth;
   account: Account | null;
   accounts: Account[];
-  subscription: null | { tier: string; cuBalance: number | null; cuRate: number | null };
+  subscription: null | { tier?: string | null; cuBalance: number | null; cuRate: number | null; assignmentsCount?: number | null };
   specs: { key: Spec; eligible: boolean }[];
   runtimes: Machine[];
   sessions: Kernel[];

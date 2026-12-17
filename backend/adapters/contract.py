@@ -4,7 +4,7 @@ import json
 import socket
 from uuid import uuid4
 
-from .colab import spec
+from .colab import notebook_hash, spec
 from .journal import now
 from .output import reviewable
 from .resources import owned, resources, sessions
@@ -249,18 +249,18 @@ def plan(cloud, action, p):
         detail = ('撤销当前账号的 Google 授权并移除本地刷新凭据；其他已授权账号保留；不会释放该账号的实例，'
                   '自动回收将暂停。请先处理：' + (', '.join(live) or '无自建实例'))
     elif action == 'colabRefresh':
-        detail = '查询 Colab 订阅、规格资格和实际实例列表。'
+        detail = '使用 google-colab-cli 同一 Colab 后端查询 CU 余额/费率、可用 GPU/TPU 规格和实际实例列表。'
     elif action == 'colabCreate':
         check(caps['jupyter'], '请先安装 Jupyter 通道依赖再创建实例', 'DEPENDENCY')
         check(not any(j['action'] == 'colabCreate' and j.get('owner') == owner for j in active),
               '当前账号已有实例申请进行中，请等待回执', 'BUSY')
         check(any(item['eligible'] and item['key'] == p['spec'] for item in account_data(db, account, 'specs', [])),
-              '请先刷新并选择有资格的规格；资格不保证库存', 'INELIGIBLE')
+              '请先同步并选择账号有资格的规格；资格不保证库存', 'INELIGIBLE')
         check(not any(j['owner'] == owner and j['action'] == 'colabCreate' for j in db.unresolved()),
               '存在结果未知的原申请，请先对账，避免重复扣费', 'UNVERIFIED')
         data.update(p)
-        detail = (f"{json.dumps(p['spec'])} · 最长 {p['maxMinutes']} 分钟（本机计时）；可能消耗 CU，"
-                  '余额和费率未知，非扣费上限；建议优先复用。')
+        detail = (f"{json.dumps(p['spec'])} · 最长 {p['maxMinutes']} 分钟（本机计时）；可能消耗 Colab CU，"
+                  '余额和费率以同步结果为准，本地时限非扣费上限；建议优先复用；后端按当前账号订阅判定资格与容量。')
         if p['releasePolicy'] == 'whenIdle':
             detail += '授权自动释放：执行结束、取消、断开或到期后，关闭本次空闲独占会话，仅删除可核实无其他占用的自建实例。离线或无法核实时需手动处理。'
         else:
@@ -310,7 +310,8 @@ def new_job(action, data, row=None):
     job = dict(jobId=uuid4().hex, action=action, status='queued', createdAt=start, updatedAt=start,
                deadline=start + 3600000, message='已确认，正在准备', **data)
     if action == 'colabCreate':
-        job.update(requestId=str(uuid4()), runtimeId='flow-' + uuid4().hex, deadline=start + data['maxMinutes'] * 60000)
+        job.update(requestId=str(uuid4()), runtimeId='flow-' + uuid4().hex, nbh=notebook_hash(),
+                   deadline=start + data['maxMinutes'] * 60000)
     if action in ('jupyterExecute', 'jupyterConnect') and row and row.get('deadline'):
         job.update(deadline=min(job['deadline'], row['deadline']))
     return job

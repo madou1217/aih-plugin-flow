@@ -179,9 +179,10 @@ class Cloud:
                 message = str(error)
                 if error.code == 'CANCELLED' or error.code == 'DENIED' and task.cancelled():
                     status = 'cancelled'
-                if isinstance(error, HttpError) and error.status in (400, 401, 403, 429) and (
-                        job['action'] == 'colabCreate' and not task.job.get('operation') and not job.get('submitted')):
+                if error.code == 'REJECTED':
                     status = 'failed'
+                if error.code == 'UNVERIFIED' and task.job.get('submitted'):
+                    status = 'unknown'
             if isinstance(error, ImportError):
                 message = '缺少可选依赖，请安装 adapters/requirements.txt'
             if status == 'unknown':
@@ -277,7 +278,10 @@ class Cloud:
                 resources.update(db, 'sessions', session['sessionId'], session)
         if not owner or not account or account['id'] != owner:
             return
-        row = resources.resources(db, account).get(job.get('runtimeId'))
+        if action == 'colabCreate':
+            row = resources.find_created_row(db, account, job['jobId'])
+        else:
+            row = resources.resources(db, account).get(job.get('runtimeId'))
         if not row or not row.get('createJob') or row.get('releasedAt'):
             return
         if action == 'colabCreate' and not row.get('receipt'):
