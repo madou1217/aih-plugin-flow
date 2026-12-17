@@ -1,0 +1,15 @@
+{
+  "name": "aih-flow-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/main.tsx --bundle --format=iife --target=es2020 --charset=utf8 --minify --outfile=dist/main.js"
+  },
+  "dependencies": {
+    "preact": "10.27.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3"
+  }
+}
