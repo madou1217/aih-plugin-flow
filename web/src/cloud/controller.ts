@@ -13,12 +13,12 @@ export type Job = {
   runtimeId?: string; sessionId?: string; output?: string; deadline?: number;
   artifacts?: { name: string; size: number; sha256: string; path: string }[];
 };
-export type Desktop = { configured: boolean; pending: boolean; message: string; managed: boolean };
-export type Account = { id: string; scope: 'readonly' | 'full' };
+export type Auth = { source: string; client: string; message: string };
+export type Account = { id: string; scope: string; email?: string };
 export type CloudStatus = {
   device: string; serverTime: number; refreshedAt?: number | null;
   capabilities: { oauth: boolean; jupyter: boolean; local: boolean; missing: string[] };
-  desktop: Desktop;
+  auth: Auth;
   account: Account | null;
   accounts: Account[];
   subscription: null | { tier: string; cuBalance: number | null; cuRate: number | null };
@@ -28,7 +28,7 @@ export type CloudStatus = {
   jobs: Job[];
 };
 export const actions: Record<string, string> = {
-  colabSetup: '配置桌面客户端', colabAuthorize: 'Google 授权', colabSelectAccount: '切换当前账号', colabRevoke: '撤销授权',
+  colabAuthorize: 'Google 授权', colabSelectAccount: '切换当前账号', colabRevoke: '撤销授权',
   colabRefresh: '同步 Colab', colabCreate: '申请实例', colabRelease: '释放实例',
   jupyterConnect: '连接内核', jupyterReconnect: '重连原会话', jupyterExecute: '执行代码',
   jupyterDisconnect: '断开会话', cloudCancel: '请求取消', cloudReconcile: '核实原作业'
@@ -61,7 +61,7 @@ export function useCloud() {
     try {
       const next = await window.aih.call<CloudStatus>('cloudStatus', {});
       if (request !== epoch.current) return;
-      if (!next?.capabilities || !Array.isArray(next.jobs) || !Array.isArray(next.accounts) || !next.desktop) throw new Error('环境返回格式无效');
+      if (!next?.capabilities || !Array.isArray(next.jobs) || !Array.isArray(next.accounts) || !next.auth) throw new Error('环境返回格式无效');
       set(next);
       offline('');
     } catch (e) {
@@ -70,7 +70,7 @@ export function useCloud() {
       if (request === epoch.current) spin(false);
     }
   }, []);
-  const live = data?.jobs.some(active) || data?.desktop?.pending;
+  const live = data?.jobs.some(active);
   useEffect(() => {
     let timer = 0;
     let stopped = false;

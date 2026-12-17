@@ -1,4 +1,10 @@
-"""Google installed-app flow. Only the published backend owns the callback and tokens."""
+"""Google OAuth using the public google-colab-cli OAuth client (allowed for Colab API).
+
+The public OAuth client id and public installed-app secret are the same values
+shipped in googlecolab/google-colab-cli (Apache-2.0).  No Google Cloud project,
+Colab API enablement or user-created OAuth client is needed; eligibility is
+determined by the authorized Google account's Colab subscription.
+"""
 
 import base64
 import hashlib
@@ -17,8 +23,19 @@ from . import vault
 from .transport import CloudError, HttpError, check, digest, http, receive
 
 GOOGLE = 'https://oauth2.googleapis.com/'
-SCOPE = 'https://www.googleapis.com/auth/colaboratory'
-SCOPES = {'readonly': SCOPE + '.readonly', 'full': SCOPE}
+# Bundled public OAuth client from googlecolab/google-colab-cli (oauth_config.json).
+CLIENT_ID = '764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com'
+CLIENT_SECRET = 'd-FL95Q19q7MQmFpd7hHD0Ty'
+COLAB_SCOPE = 'https://www.googleapis.com/auth/colaboratory'
+# Same public scopes as google-colab-cli (auth.PUBLIC_SCOPES).
+SCOPES = (
+    'openid',
+    'https://www.googleapis.com/auth/userinfo.profile',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/cloud-platform',
+    COLAB_SCOPE,
+    'https://www.googleapis.com/auth/drive.file',
+)
 
 
 def _browser(url):
@@ -48,8 +65,9 @@ class _Callback(BaseHTTPRequestHandler):
     def do_GET(self):
         target = urlsplit(self.path)
         args = parse_qs(target.query, max_num_fields=24)
+        hosts = self.headers.get_all('Host') or []
         ok = (self.client_address[0] == '127.0.0.1' and
-              self.headers.get_all('Host') == [self.server.host] and
+              len(hosts) == 1 and hosts[0] in self.server.allowed_hosts and
               not target.scheme and not target.netloc and target.path == '/' and
               len(args.get('state', [])) == 1 and
               hmac.compare_digest(args['state'][0].encode(), self.server.state) and
@@ -65,17 +83,18 @@ class _Callback(BaseHTTPRequestHandler):
         self.wfile.write(b'Return to Flow to check authorization.' if ok else b'Invalid callback.')
 
 
-def _grant(client, scope, cancelled):
+def _grant(cancelled):
     state, nonce, verifier = (secrets.token_urlsafe(48) for _ in range(3))
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
     with _Loopback(('127.0.0.1', 0), _Callback) as server:
-        server.host = f'127.0.0.1:{server.server_port}'
+        server.host = f'localhost:{server.server_port}'
+        server.allowed_hosts = {server.host, f'127.0.0.1:{server.server_port}'}
         server.state = state.encode()
         server.deadline = time.monotonic() + 180
         server.code = None
         redirect = 'http://' + server.host + '/'
-        query = urlencode(dict(client_id=client, redirect_uri=redirect, response_type='code',
-                               scope='openid ' + SCOPES[scope], access_type='offline',
+        query = urlencode(dict(client_id=CLIENT_ID, redirect_uri=redirect, response_type='code',
+                               scope=' '.join(SCOPES), access_type='offline',
                                state=state, nonce=nonce, prompt='select_account consent',
                                code_challenge=challenge.rstrip(b'='), code_challenge_method='S256'))
         try:
@@ -92,18 +111,18 @@ def _grant(client, scope, cancelled):
 
 class OAuth:
     def __init__(self, namespace):
-        self.client = os.environ.get('FLOW_COLAB_CLIENT_ID', '')
-        self.desktop = os.environ.get('FLOW_COLAB_DESKTOP') == '1'
-        self.configured = bool(re.fullmatch(r'[a-zA-Z0-9-]+\.apps\.googleusercontent\.com', self.client))
+        self.client = CLIENT_ID
+        self.client_digest = digest(self.client)
         self.namespace = namespace
         self._lock = threading.Lock()
         self._access = None
 
     def _key(self, account):
-        check(account['client'] == digest(self.client), 'OAuth 客户端已更换，请恢复原配置', 'IDENTITY')
+        check(account.get('client') == self.client_digest,
+              'OAuth 客户端已更换，请撤销旧账号后重新授权', 'IDENTITY')
         return 'refresh:' + self.namespace + ':' + account['id'] + ':' + account['grant']
 
-    def _exchange(self, client_secret, data, scope, nonce=None):
+    def _exchange(self, data, nonce=None):
         try:
             from google.auth.transport.requests import Request
             from google.oauth2.id_token import verify_oauth2_token
@@ -112,16 +131,18 @@ class OAuth:
         with http() as session:
             try:
                 result = receive(session, 'POST', GOOGLE + 'token', data={
-                    'client_id': self.client, 'client_secret': client_secret, **data})
+                    'client_id': self.client, 'client_secret': CLIENT_SECRET, **data})
             except HttpError as exc:
                 if exc.status in (400, 401):
                     raise CloudError('REAUTHORIZE', '授权失效，请在目标设备重新授权') from None
                 raise
             # Never treat an access token or an unverified JWT as account identity.
             identity = None
+            email = ''
             if nonce or 'id_token' in result:
                 try:
                     request = Request(session=session)
+
                     def certificates(url, **kwargs):
                         return request(url, timeout=8, allow_redirects=False, **kwargs)
 
@@ -130,27 +151,30 @@ class OAuth:
                         check(hmac.compare_digest(claims['nonce'], nonce), '授权校验失败')
                     check(claims['sub'], '缺少身份')
                     identity = digest([self.client, claims['sub']])[:32]
+                    raw_email = claims.get('email', '')
+                    if (isinstance(raw_email, str) and len(raw_email) <= 254
+                            and re.fullmatch(r'[^@\s]+@[^@\s]+', raw_email)):
+                        email = raw_email
+                except CloudError:
+                    raise
                 except Exception:
                     raise CloudError('IDENTITY', 'Google 身份校验失败，请重新授权') from None
-        if nonce or 'scope' in result:
+        if nonce:
             scopes = set(result.get('scope', '').split())
-            check(SCOPES[scope] in scopes and (scope != 'readonly' or SCOPE not in scopes),
-                  '授权范围不符，请撤销旧授权并按所需范围重新授权', 'SCOPE')
+            check(COLAB_SCOPE in scopes, '授权范围不含 Colab 权限，请重新授权并同意所请求的范围', 'SCOPE')
         check(result.get('access_token') and int(result.get('expires_in', 0)) > 60,
               '授权响应无效', 'REAUTHORIZE')
-        return result, identity
+        return result, identity, email
 
-    def authorize(self, scope, accounts, cancelled):
-        check(self.configured and self.desktop, '请在目标设备配置桌面 OAuth 并授权', 'DESKTOP')
-        client_secret = vault.secret('desktop:' + self.client)
-        nonce, data = _grant(self.client, scope, cancelled)
-        result, identity = self._exchange(client_secret, data, scope, nonce)
-        existing = (accounts or {}).get(identity)
-        check(not (existing and existing.get('scope') == 'full' and scope == 'readonly'),
-              '该账号已有完整授权，降级前请先撤销原授权', 'SCOPE')
+    def authorize(self, accounts, cancelled):
+        nonce, data = _grant(cancelled)
+        result, identity, email = self._exchange(data, nonce)
+        check(identity, '缺少 Google 账号身份', 'IDENTITY')
         check(result.get('refresh_token'), '缺少离线授权，请重新授权', 'REAUTHORIZE')
-        account = dict(id=identity, scope=scope, client=digest(self.client),
+        account = dict(id=identity, scope='full', client=self.client_digest,
                        grant=secrets.token_hex(12))
+        if email:
+            account['email'] = email
         with self._lock:
             check(not cancelled(), '授权已取消', 'DENIED')
             vault.save(self._key(account), result['refresh_token'])
@@ -167,8 +191,8 @@ class OAuth:
             if (not force and self._access and self._access[0] == account['grant']
                     and self._access[2] > time.monotonic()):
                 return self._access[1]
-            result, identity = self._exchange(vault.secret('desktop:' + self.client), dict(
-                grant_type='refresh_token', refresh_token=vault.secret(key)), account['scope'])
+            result, identity, _ = self._exchange(dict(
+                grant_type='refresh_token', refresh_token=vault.secret(key)))
             check(not identity or identity == account['id'], '账号不匹配，任务暂停', 'IDENTITY')
             if result.get('refresh_token'):
                 vault.save(key, result['refresh_token'])

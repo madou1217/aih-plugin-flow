@@ -8,8 +8,6 @@ import threading
 import time
 from collections import OrderedDict
 
-import desktop as desktop_setup
-
 from . import contract, resources
 from .colab import Colab
 from .journal import Journal, Task, now
@@ -27,10 +25,9 @@ class Cloud:
     def __init__(self, state_dir: str):
         self.db = Journal(state_dir)
         contract.migrate_accounts(self.db)
-        self.managed_desktop = desktop_setup.bootstrap(self.db)
         self.oauth = OAuth(self.db.namespace)
+        contract.prune_foreign_accounts(self.db, self.oauth.client_digest)
         self.local = Local()
-        self.desktop = desktop_setup.Desktop(self, self.managed_desktop)
         self.outputs = OrderedDict()
         self._secret = secrets.token_bytes(32)
         self._stop = threading.Event()
@@ -48,19 +45,6 @@ class Cloud:
 
     def accounts(self) -> dict:
         return contract.account_rows(self.db)
-
-    def configure_desktop(self, client_id: str) -> None:
-        with self.db.mutex:
-            self._open()
-            check(not any(j['remote'] for j in self.db.jobs(active=True)), '云端任务仍在运行，请稍后配置', 'BUSY')
-            oauth = OAuth(self.db.namespace)
-            check(oauth.desktop and oauth.configured and oauth.client == client_id,
-                  '目标设备桌面配置与客户端不匹配', 'DESKTOP')
-            rows = self.accounts()
-            check(not any(row.get('client') != digest(client_id) for row in rows.values()),
-                  '已有授权账号使用其他客户端，请先撤销全部授权再更换客户端', 'IDENTITY')
-            self.oauth = oauth
-            self._secret = secrets.token_bytes(32)
 
     def _open(self):
         check(not self._stop.is_set(), '本代实例已退役', 'CLOSED')
@@ -230,8 +214,6 @@ class Cloud:
                 check(target in rows, '要切换的 Colab 账号不存在，请刷新', 'NOT_FOUND')
                 self.db.set('activeAccount', target)
             return 'succeeded', '已切换当前 Colab 账号'
-        if action == 'colabSetup':
-            return self.desktop.configure(task)
         if action in contract.AUTH:
             return self._authorize(task, account, params)
         if action.startswith('jupyter'):
@@ -246,7 +228,7 @@ class Cloud:
             def cancelled():
                 return self._stop.is_set() or task.cancelled()
             rows = contract.account_rows(self.db)
-            new = self.oauth.authorize(params['scope'], rows, cancelled)
+            new = self.oauth.authorize(rows, cancelled)
             with self.db.transaction():
                 current = contract.account_rows(self.db)
                 previous = current.get(new['id'])
@@ -261,7 +243,7 @@ class Cloud:
                     self.oauth.discard(previous)
                 except CloudError:
                     return 'succeeded', '新授权生效并已设为当前账号；原系统凭据清理未核实，请手动检查'
-            return 'succeeded', '已授权并设为当前 Colab 账号，请同步订阅及资源'
+            return 'succeeded', '已授权并设为当前 Colab 账号，请同步 Colab 订阅与实例'
         check(account, '请先选择要撤销的 Colab 账号', 'REAUTHORIZE')
         rows = contract.account_rows(self.db)
         check(rows.get(account['id']), '原账号授权不可用', 'IDENTITY')

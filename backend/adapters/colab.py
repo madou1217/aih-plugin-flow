@@ -67,7 +67,7 @@ class Colab:
 
     def _call(self, path, method='GET', **kwargs):
         if path not in ('subscription', 'runtimespecs') or method != 'GET':
-            check(self.account['scope'] == 'full', '此操作需要重新授予完整 Colab 范围', 'SCOPE')
+            check(self.account['scope'] == 'full', '此操作需要 Colab 管理授权', 'SCOPE')
         with http() as session:
             for attempt in range(2):
                 token = self.oauth.token(self.account, force=bool(attempt))
@@ -132,4 +132,4 @@ class Colab:
         return False
 
     def delete(self, runtime_id):
-        self._call('runtimes/' + identifier(runtime_id), 'DELETE')
+        self._call('runtimes/' + identifier(runtime_id), 'DELETE', params={'allowMissing': 'true'})

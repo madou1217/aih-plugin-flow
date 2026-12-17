@@ -27,17 +27,16 @@ const machineHint = (row: Machine, expired: boolean) => {
 
 export function Account({ panel }: { panel: Panel }) {
   const { data, run } = panel;
-  const { account, accounts, subscription, capabilities, desktop } = data;
-  const complete = account?.scope === 'full';
+  const { account, accounts, subscription, capabilities, auth } = data;
   const granting = data.jobs.some(j => j.action === 'colabAuthorize' && active(j));
-  const settingUp = data.jobs.some(j => j.action === 'colabSetup' && active(j));
   const switching = data.jobs.some(j => j.action === 'colabSelectAccount' && active(j));
   const oauthReady = capabilities.oauth;
   const missing = capabilities.missing;
+  const label = (item: { id: string; email?: string }) => item.email || item.id.slice(0, 12);
   return <section class="sheet">
     <div class="row wrap">
       <h2><Icon name="cloud" size={21} />Google Colab</h2>
-      <span class={`tag ${account ? 'succeeded' : ''}`}>{account ? `${accounts.length} 个授权账号 · ${complete ? '当前完整授权' : '当前只读授权'}` : '未连接账号'}</span>
+      <span class={`tag ${account ? 'succeeded' : ''}`}>{account ? `${accounts.length} 个授权账号` : '未连接账号'}</span>
     </div>
     <div class="cloud-metrics">
       <div><small>Colab 订阅</small><strong>{subscription ? tiers[subscription.tier] || subscription.tier : '待查询'}</strong></div>
@@ -48,8 +47,8 @@ export function Account({ panel }: { panel: Panel }) {
       {accounts.map(item => {
         const current = account?.id === item.id;
         return <div class="row wrap" role="listitem" key={item.id}>
-          <div class="inline wrap"><code title={item.id}>{item.id.slice(0, 12)}</code>
-            <span class={`tag ${item.scope === 'full' ? 'succeeded' : ''}`}>{item.scope === 'full' ? '完整授权' : '只读授权'}</span>
+          <div class="inline wrap"><code title={item.email || item.id}>{label(item)}</code>
+            <span class="tag succeeded">Colab 已授权</span>
             {current && <span class="tag running">当前账号</span>}</div>
           {!current && <button class="btn quiet" disabled={switching} onClick={() => run('colabSelectAccount', { accountId: item.id })}>
             {switching ? '切换中…' : '切换到此账号'}</button>}
@@ -57,35 +56,19 @@ export function Account({ panel }: { panel: Panel }) {
       })}
     </div>}
     {account ? <small>当前账号云端清单 · {dateLabel(data.refreshedAt)}</small> :
-      <p>先配置桌面 OAuth 客户端并授权目标设备上的 Google 账号：只读可查询订阅与规格，连接、创建和释放实例需要完整 Colab 权限。可授权多个 Google 账号并随时切换当前账号。</p>}
-    {desktop.managed && !desktop.configured && <p class="hint" role="status">桌面客户端由目标环境变量管理；请核对 FLOW_COLAB_CLIENT_ID、系统安全库密钥与 Python 依赖后重新启用插件，插件内向导不会覆盖。</p>}
-    {!desktop.managed && !desktop.configured && <div class="cloud-setup stack">
-      <strong>1 · 配置 Google 桌面 OAuth 客户端</strong>
-      <p class="hint">Google Colab API 需要由你提供启用 Colab API 的桌面应用 OAuth 客户端。一个客户端可授权多个 Google 账号；无需安装 gcloud，gcloud 登录不能代替此步骤。</p>
-      <ol class="cloud-guide">
-        <li>打开 <code>https://console.cloud.google.com/</code>，新建或选择项目。</li>
-        <li>进入「API 和服务 → 库」，搜索并启用 <strong>Colab API</strong>。</li>
-        <li>配置「OAuth 同意屏幕」；自用时可把自己和其他要使用的账号加入测试用户。</li>
-        <li>打开「凭据 → 创建凭据 → OAuth 客户端 ID」，应用类型选择「桌面应用」，创建后下载 JSON。</li>
-      </ol>
-      <p class="hint">点击下方按钮会在目标设备打开 180 秒本机配置页，请选择该 JSON 导入；无需把文件内容粘贴到此处。</p>
-      <div><button class="btn" disabled={desktop.pending || settingUp || missing.length > 0}
-        onClick={() => run('colabSetup')}><Icon name="sliders" />{desktop.pending || settingUp ? '等待本机导入客户端 JSON…' : '在目标设备配置'}</button></div>
-    </div>}
-    {desktop.message && <small role="status">{desktop.message}</small>}
+      <p>使用 google-colab-cli 内置的官方 OAuth 客户端授权 Google 账号；无需 Google Cloud 项目、启用 API 或自建 OAuth 客户端。订阅附带的 Colab 权益（CPU/GPU/TPU、高内存等）由被授权的 Google 账号决定。</p>}
+    <small role="status">{auth.message}</small>
     <div class="inline wrap">
-      {!account && <button class="btn primary" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'readonly' })}>
-        <Icon name="link" />只读连接</button>}
+      {!account && <button class="btn primary" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize')}>
+        <Icon name="link" />{granting ? '等待浏览器授权…' : '授权 Google 账号'}</button>}
       {account && <button class="btn primary" disabled={!oauthReady} onClick={() => run('colabRefresh')}><Icon name="refresh" />同步 Colab</button>}
-      {account && <button class="btn" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'readonly' })}>
-        <Icon name="link" />添加只读账号</button>}
-      <button class="btn" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize', { scope: 'full' })}>
-        <Icon name="desktop" />{!account ? '授权管理实例' : complete ? '添加/重新授权管理账号' : '升级或添加管理账号'}</button>
+      {account && <button class="btn" disabled={!oauthReady || granting} onClick={() => run('colabAuthorize')}>
+        <Icon name="link" />添加或重新授权账号</button>}
       {account && <button class="btn quiet danger" disabled={switching} onClick={() => run('colabRevoke')}>撤销当前账号授权</button>}
     </div>
     {missing.length > 0 && <p class="hint">目标 Python 环境缺少 {missing.join('、')}；请安装 backend/adapters/requirements.txt 后重新启用插件。</p>}
-    {missing.length === 0 && !oauthReady && !desktop.configured && <p class="hint">尚未配置桌面 OAuth 客户端，授权按钮暂不可用。授权只使用你自己的客户端，不读取 Gemini 登录态、AIH 账号或其他浏览器登录凭据。</p>}
-    <p class="hint">{granting ? '请在目标设备的系统浏览器中选择要授权的 Google 账号并完成授权。' : accounts.length > 1 ? '切换只改变当前操作与展示的账号，其他账号的授权、资源和作业记录保持独立；撤销只影响当前账号。' : account ? '撤销不会释放已分配的实例。当前账号的资源与作业独立记录。' : '订阅名称不能代替 Colab 授权，也不能用来推算 CU 余额。'}</p>
+    {missing.length === 0 && !oauthReady && <p class="hint">缺少 OAuth 或系统安全库依赖，授权按钮暂不可用。</p>}
+    <p class="hint">{granting ? '请在目标设备的系统浏览器中选择要授权的 Google 账号并完成授权。' : accounts.length > 1 ? '切换只改变当前操作与展示的账号，其他账号的授权、资源和作业记录保持独立；撤销只影响当前账号。' : account ? '撤销不会释放已分配的实例。当前账号的资源与作业独立记录。' : '授权使用 google-colab-cli 官方客户端与系统浏览器 PKCE，不读取 Gemini 登录态、AIH 账号或其他浏览器凭据。'}</p>
   </section>;
 }
 
@@ -96,18 +79,18 @@ export function Offers({ panel }: { panel: Panel }) {
   const [policy, setPolicy] = useState('whenIdle');
   const [agreed, agree] = useState(false);
   const selected = data.specs.find(item => item.eligible && signature(item.key) === spec);
-  const canCreate = data.account?.scope === 'full' && data.capabilities.jupyter && !!selected
+  const canCreate = data.account && data.capabilities.jupyter && !!selected
     && /^\d{1,4}$/.test(minutes) && +minutes > 0 && +minutes <= 1440;
   return <section class="sheet">
-    <div class="row wrap"><h2><Icon name="plus" />申请新实例</h2><small>资格不保证实时库存</small></div>
+    <div class="row wrap"><h2><Icon name="plus" />申请新实例</h2><small>资格来自当前账号 Colab 订阅 · 不保证库存</small></div>
     {data.specs.length ? <div class="cloud-offers">{data.specs.map(({ key, eligible }) => {
       const id = signature(key);
       return <button class="choice" key={id} disabled={!eligible} aria-pressed={spec === id} onClick={() => { choose(id); agree(false); }}>
         <div class="grow"><strong>{key.accelerator === 'NONE' ? 'CPU' : key.accelerator}</strong>
-          <small>{key.shape === 'SHAPE_HIGHMEM' ? '高内存' : '标准内存'} · {eligible ? '可申请' : '无资格'}</small></div>
+          <small>{key.shape === 'SHAPE_HIGHMEM' ? '高内存' : '标准内存'} · {eligible ? '可申请' : '订阅无资格'}</small></div>
         {spec === id && <Icon name="check" />}
       </button>;
-    })}</div> : <p class="hint">同步 Colab 后，选择账号有资格使用的 CPU、GPU 或 TPU 规格；优先复用已有实例。</p>}
+    })}</div> : <p class="hint">同步 Colab 后查看当前账号的订阅授予的 CPU、GPU 或 TPU 规格资格；优先复用已有实例。</p>}
     <div class="cloud-fields">
       <Field title="本地时限 · 1–1440 分钟"><input inputMode="numeric" value={minutes} onInput={e => { adjust(e.currentTarget.value); agree(false); }} /></Field>
       <Field title="回收策略"><select value={policy} onChange={e => { setPolicy(e.currentTarget.value); agree(false); }}>
@@ -124,7 +107,7 @@ export function Offers({ panel }: { panel: Panel }) {
       agree(false);
       void run('colabCreate', { spec: selected.key, maxMinutes: +minutes, releasePolicy: policy });
     }}><Icon name="plus" />预览申请</button>
-      <small>{data.account?.scope !== 'full' ? '需实例管理权限' : !data.capabilities.jupyter ? '需安装 Jupyter 依赖' : selected ? specLabel(selected.key) : '优先复用已有实例'}</small></div>
+      <small>{!data.account ? '需先授权 Google 账号' : !data.capabilities.jupyter ? '需安装 Jupyter 依赖' : selected ? specLabel(selected.key) : '优先复用已有实例'}</small></div>
   </section>;
 }
 
@@ -158,7 +141,7 @@ export function Machines({ panel }: { panel: Panel }) {
   return <section class="sheet">
     <div class="row wrap"><h2><Icon name="desktop" />运行时</h2><span class="tag">{data.runtimes.length}</span></div>
     {data.runtimes.map(row => <MachineRow key={row.runtimeId} row={row} panel={panel} />)}
-    {!data.runtimes.length && <p class="hint">{data.account?.scope !== 'full' ? '需要管理权限才能查看已有实例。' : '未发现实例。先同步云端清单，避免重复申请。'}</p>}
-    <p class="hint">刷新只读取云端清单；不会模拟活动、阻止平台回收或承诺永久在线。释放结果以查询和列表回查为准。</p>
+    {!data.runtimes.length && <p class="hint">{!data.account ? '请先授权 Google 账号。' : '未发现实例。先同步云端清单，避免重复申请。'}</p>}
+    <p class="hint">刷新只读取 Colab API 清单；不会模拟活动、阻止平台回收或承诺永久在线。释放结果以查询和列表回查为准。</p>
   </section>;
 }

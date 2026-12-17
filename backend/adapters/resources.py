@@ -64,7 +64,7 @@ def refresh(task, client):
                         old.update(lost=True, status='missing', releaseStatus='unverified')
                     rows[rid] = old
             db.set('runtimes:' + account['id'], rows)
-    return 'succeeded', '已刷新订阅和规格' + ('及实例清单' if actual is not None else '；只读授权不列实例')
+    return 'succeeded', '已刷新 Colab 订阅、规格资格及实例清单'
 
 
 def _operation(task, client):
@@ -115,7 +115,13 @@ def create(task, client):
         code = op['error'].get('code')
         if code == 6:
             raise CloudError('UNVERIFIED', '实例名已存在，未取得本次创建成功回执，不能接管')
-        return 'failed', '申请未成功，请检查资格、配额和可用库存'
+        if code == 9:
+            return 'failed', 'Colab 拒绝创建（FAILED_PRECONDITION）：可能账号无该规格的订阅资格或配额、并发会话已达上限，或当前容量不足；请核对订阅后重试'
+        if code == 7:
+            return 'failed', '账号无权创建该实例（PERMISSION_DENIED）；请确认该 Google 账号的 Colab 订阅与授权'
+        if code == 3:
+            return 'failed', 'Colab 判定规格参数无效（INVALID_ARGUMENT）；请刷新规格资格后重新选择'
+        return 'failed', '申请未成功，请检查 Colab 订阅资格、配额和可用库存'
     actual = allocation(op['response'])
     check(actual['runtimeId'] == rid and actual['spec'] == job['spec'],
           '实际实例或规格与申请不符，请人工核实', 'IDENTITY')

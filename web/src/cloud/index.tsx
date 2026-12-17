@@ -15,7 +15,7 @@ function History({ panel }: { panel: Panel }) {
   return <section class="sheet cloud-history">
     <div class="row wrap"><h2><Icon name="runs" />操作记录</h2>
       <small role="status">{data.jobs.filter(active).length} 项进行中 · {data.jobs.filter(j => j.status === 'unknown').length} 项待核实</small></div>
-    {!job ? <p class="hint">每次授权、申请、配置、执行与释放都会留下独立记录。关闭页面不会取消任务；重启后未核实作业需对账。</p> : <>
+    {!job ? <p class="hint">每次授权、申请、执行与释放都会留下独立记录。关闭页面不会取消任务；重启后未核实作业需对账。</p> : <>
       <div class="cloud-jobs">{data.jobs.map(j => <button class="choice" key={j.jobId} onClick={() => focus(j.jobId)} aria-pressed={job.jobId === j.jobId}>
         <div class="grow"><strong>{actions[j.action] || j.action}</strong><small>{dateLabel(j.createdAt)}</small></div>
         <span class={`tag ${j.status}`}>{labels[j.status] || j.status}</span>
