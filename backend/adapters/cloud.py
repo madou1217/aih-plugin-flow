@@ -338,7 +338,7 @@ class Cloud:
             lines.append('停用或退役不会释放云端实例，自动回收将暂停，也不会撤销已授权账号；'
                          '请先在插件内断开会话、释放自建实例并核实待处理作业。')
         text = '\n'.join(lines)
-        return text if len(text) <= 6000 else text[:5990] + '…（摘要过长，请在插件内核对）'
+        return text if len(text) <= 3500 else text[:3490] + '…（摘要过长，请在插件内核对）'
 
     def _auto_release(self, account, row):
         rid = row['runtimeId']

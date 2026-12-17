@@ -136,7 +136,10 @@ class Workbench:
             if action == 'retireSummary':
                 local = db.summary().get('summary', '')
                 cloud = self.cloud.retire_summary()
-                return {'summary': '\n'.join(part for part in (local, cloud) if part)}
+                summary = '\n'.join(part for part in (local, cloud) if part)
+                if len(summary) > 4000:
+                    summary = summary[:3990] + '…（摘要过长，请在插件内核对）'
+                return {'summary': summary}
             return db.snapshot(sys.platform, list(processes.interpreters()))
 
     def confirm(self, action, params, request, phase, revision):
