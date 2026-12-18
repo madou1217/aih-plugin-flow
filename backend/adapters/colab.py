@@ -288,7 +288,7 @@ class Colab:
         check(isinstance(nbh, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', nbh),
               '实例申请标识无效')
         raw = self._request('GET', TUN + '/assign', params=self._assign_params(nbh, spec_value),
-                            timeout=_assign_timeout())
+                            timeout=_assign_timeout(), retries=1)
         check(isinstance(raw, dict), 'Colab 分配响应无效', 'PROTOCOL')
         if 'endpoint' in raw or 'runtimeProxyInfo' in raw:
             endpoint = identifier(raw.get('endpoint'))

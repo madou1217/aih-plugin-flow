@@ -115,17 +115,38 @@ def _allocate(task, client):
     job = task.job
     spec_value = spec(job['spec'])
     nbh = job['nbh']
+    raw_retries = os.environ.get('COLAB_CLI_ASSIGN_RETRIES')
     try:
-        retries = int(os.environ.get('COLAB_CLI_ASSIGN_RETRIES', '3') or '3')
+        max_retries = None if raw_retries in (None, '') else max(0, min(10, int(raw_retries)))
     except ValueError:
-        retries = 3
+        max_retries = None
     try:
         backoff = float(os.environ.get('COLAB_CLI_RETRY_BACKOFF', '10') or '10')
     except ValueError:
         backoff = 10.0
-    retries = max(0, min(10, retries))
     backoff = max(0.0, min(120.0, backoff))
     attempts = 0
+
+    def retry_wait(reason):
+        nonlocal attempts
+        if max_retries is not None and attempts >= max_retries:
+            if task.job.get('submitted'):
+                raise CloudError('UNVERIFIED', reason + '；结果待核实，请刷新核实后对账')
+            raise CloudError('REJECTED', reason + '；请稍后重试')
+        delay = min(60.0, backoff * (2 ** min(attempts, 3)))
+        started = task.db.job(task.job['jobId']).get('createdAt', 0)
+        waited = max(0, int((now() - started) / 1000))
+        wait_note = f'{int(round(delay))} 秒后自动继续等待' if delay >= 1 else '立即自动继续等待'
+        task.patch(message=f'{reason}（已等待 {waited} 秒）；{wait_note}，无需手动对账')
+        task.wait(delay)
+        task.check_open()
+        attempts += 1
+        if task.cancelled() or task.expired():
+            current = task.db.job(task.job['jobId'])
+            if current.get('submitted'):
+                raise CloudError('UNVERIFIED', '已取消或超过申请等待时限；原实例申请结果待核实，请刷新或对账')
+            raise CloudError('CANCELLED', '已取消或超时，未派发')
+
     while True:
         task.check_open()
         job = task.db.job(task.job['jobId'])
@@ -134,19 +155,23 @@ def _allocate(task, client):
         try:
             state, payload = client.begin_assign(nbh, spec_value)
         except HttpError as exc:
-            if exc.status in (502, 503, 504) or (job.get('submitted') and exc.status in (401, 403)):
-                error = _assign_rejection(spec_value, exc.status)
+            if exc.status in (502, 503, 504):
                 if job.get('submitted'):
-                    raise CloudError('UNVERIFIED', str(error)) from None
-                raise error from None
+                    retry_wait(f'Colab 仍在分配中：分配接口暂不可用（HTTP {exc.status}）')
+                else:
+                    retry_wait(f'连接 Colab 分配接口暂不可用（HTTP {exc.status}）')
+                continue
+            if job.get('submitted') and exc.status in (401, 403):
+                raise CloudError('UNVERIFIED', str(_assign_rejection(spec_value, exc.status))) from None
             raise _assign_rejection(spec_value, exc.status) from None
         except CloudError as exc:
-            if exc.code == 'NETWORK':
-                message = '连接 Colab 分配接口失败或超时；请稍后重试或刷新核实'
-                if job.get('submitted'):
-                    raise CloudError('UNVERIFIED', message) from None
-                raise CloudError('REJECTED', message) from None
-            raise
+            if exc.code != 'NETWORK':
+                raise
+            if job.get('submitted'):
+                retry_wait('Colab 仍在分配中：核实分配状态的连接失败或超时')
+            else:
+                retry_wait('连接 Colab 分配接口失败或超时')
+            continue
         if state == 'allocated':
             return payload
         xsrf = payload
@@ -161,17 +186,11 @@ def _allocate(task, client):
         except HttpError as exc:
             if exc.status not in (502, 503, 504):
                 raise _assign_rejection(spec_value, exc.status) from None
-            transient = _assign_rejection(spec_value, exc.status)
+            retry_wait(f'Colab 仍在分配中：分配接口暂不可用（HTTP {exc.status}）')
         except CloudError as exc:
             if exc.code != 'NETWORK':
                 raise
-            transient = CloudError('UNVERIFIED', '连接 Colab 分配接口失败或超时；结果待核实，请刷新核实后对账，不会盲目重复申请')
-        attempts += 1
-        if attempts > retries:
-            raise transient
-        task.wait(backoff * (2 ** (attempts - 1)))
-        if task.cancelled() or task.expired():
-            raise CloudError('UNVERIFIED', '取消或超时后原实例申请结果待核实，请刷新核实后对账')
+            retry_wait('Colab 仍在分配中：等待分配回执超时或连接中断')
 
 
 def create(task, client):

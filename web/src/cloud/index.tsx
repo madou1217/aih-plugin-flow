@@ -32,7 +32,7 @@ function History({ panel }: { panel: Panel }) {
           <Icon name="stop" />请求取消</button></div>}
       </div>
     </>}
-    <p class="hint">「请求取消」只是登记取消并等待核实，不代表远端已终止或资源已释放。结果未知时先对账，不盲目重试。</p>
+    <p class="hint">等待分配中的申请会自动核实并继续等待；「请求取消」只是登记取消并等待核实，不代表远端已终止或资源已释放。仅结果未知时需先对账，不要重复申请。</p>
   </section>;
 }
 

@@ -60,8 +60,12 @@ def http():
             raise CloudError('NETWORK', '目标不可达或连接中断，请对账后处理') from None
 
 
-def receive(session, method, url, *, limit=4 << 20, binary=False, timeout=(4, 12), xssi=False, **kwargs):
-    attempts = 5 if str(method).upper() in ('GET', 'HEAD', 'PUT', 'DELETE') else 1
+def receive(session, method, url, *, limit=4 << 20, binary=False, timeout=(4, 12), xssi=False,
+            retries=None, **kwargs):
+    if retries is None:
+        attempts = 5 if str(method).upper() in ('GET', 'HEAD', 'PUT', 'DELETE') else 1
+    else:
+        attempts = max(1, int(retries))
     result = None
     for attempt in range(attempts):
         try:

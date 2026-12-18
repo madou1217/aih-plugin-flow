@@ -96,7 +96,11 @@ audience 与 nonce 后才把刷新令牌保存到系统安全库服务 `aih-plug
 `GET ccu-info` 返回 `currentBalance`、`consumptionRateHourly`、`assignmentsCount`、`eligibleGpus`、
 `eligibleTpus`；`GET assignments` 返回分配清单（`endpoint`、`accelerator`、`variant`、
 `machineShape`、`runtimeProxyInfo`）；`GET assign?nbh=&variant=&accelerator=[&shape=hm]` 返回既有
-分配或待确认 XSRF token，`POST assign` 带 `X-Goog-Colab-Token` 和相同参数完成分配；释放为
+分配或待确认 XSRF token，`POST assign` 带 `X-Goog-Colab-Token` 和相同参数完成分配；分配请求可能在 Colab
+侧排队较久。`colabCreate`/`colabRenew` 在读取超时、连接中断或 502/503/504 时保持作业运行，按指数退避
+（默认 10s 起、封顶 60s）自动用同一 `nbh` 重新 GET 核实：若已分配直接采用，否则用刷新后的 token 继续
+POST；不会创建第二个实例，进度消息显示已等待时间。只有 400/401/403/412/429 等明确拒绝、用户取消、
+超过申请等待时限或显式设置 `COLAB_CLI_ASSIGN_RETRIES` 达到上限时才结束重试。释放为
 `GET unassign/<endpoint>` 取 XSRF 后 `POST unassign/<endpoint>`。响应可带 XSSI 前缀 `)]}'`。
 运行时的 `runtimeId` 即分配 `endpoint`；身份校验用 `digest([endpoint, spec])`。运行时代理连接
 使用 `runtimeProxyInfo.url` 与 `X-Colab-Runtime-Proxy-Token`（短时 token 由 `assignments` 重新获取，

@@ -130,7 +130,8 @@ export function Offers({ panel }: { panel: Panel }) {
         <span>保活心跳 · 约每 5 分钟在独立保活内核执行一次轻量心跳，降低 Colab 空闲回收概率</span></label>
       <small class="hint">{policy === 'whenIdle'
         ? 'whenIdle 会在本次执行结束、取消、断开或到期后尝试关闭空闲会话并释放自建实例；如需反复复用同一实例，请选择 manual 并启用续期/保活。'
-        : '自动续期/保活期间实例会持续消耗 CU 直到手动释放；工作区快照保存在目标设备插件私有状态目录，释放实例时删除；续期/保活不能绕过 Google 的平台回收、最长会话限制或配额。'}</small>
+        : '自动续期/保活期间实例会持续消耗 CU 直到手动释放；工作区快照保存在目标设备插件私有状态目录，释放实例时删除；续期/保活不能绕过 Google 的平台回收、最长会话限制或配额。'}
+        {selected && selected.key.accelerator !== 'NONE' && ' GPU/TPU 分配可能排队较久；提交后会自动核实并持续等待分配，无需手动对账。'}</small>
     </div>
     <label class="cloud-agree"><input type="checkbox" checked={agreed} disabled={!canCreate} onChange={e => agree(e.currentTarget.checked)} />
       <span>接受按实际用量扣费。表中单价为参考估算、非官方固定费率；本地时限不是 CU 硬上限，余额与费率以「同步 Colab」结果为准；启用续期/保活时实例持续计费直至手动释放。</span></label>
