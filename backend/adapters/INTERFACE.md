@@ -19,7 +19,7 @@ revision: str = '') -> dict`，异常为带 `.code` 的 `ValueError`，`str(erro
 | `colabSelectAccount` | `{accountId: string}` | 切换当前操作账号；不合并或改投其他账号的实例与作业 |
 | `colabRevoke` | `{}` | 撤销**当前账号**授权（有活动或待核实作业时拒绝）；其他账号保留；不等于释放实例 |
 | `colabRefresh` | `{}` | 只读刷新当前账号的 CU 余额/费率、活动实例数、可用 GPU/TPU 规格资格和实例清单 |
-| `colabCreate` | `{spec: Spec, maxMinutes: 1..1440 的整数, releasePolicy: 'manual' 或 'whenIdle'}` | spec 取 eligible 的 specs[i].key；本地时限不是 CU 硬上限，资格不保证库存 |
+| `colabCreate` | `{spec: Spec, maxMinutes: 1..1440 的整数, releasePolicy: 'manual' 或 'whenIdle', autoRenew: boolean, keepAlive: boolean}` | spec 取 eligible 的 specs[i].key；`autoRenew`/`keepAlive` 仅允许配合 `manual`；`autoRenew` 启用本地续期、工作区快照与回收后自动续租恢复；本地时限不是 CU 硬上限，资格不保证库存 |
 | `colabRelease` | `{runtimeId: string}` | 仅有本插件创建回执（分配 endpoint + 规格 identity）、身份一致且无占用的实例；释放为 `unassign` 后按分配清单回查 |
 | `jupyterConnect` | `{runtimeId: string}` | `local` 指自管；Colab 用当前已授权账号。新建隔离会话，不接管已有内核 |
 | `jupyterReconnect` | `{sessionId: string}` | 原会话身份、独占内核、通道复核，不重放代码 |
@@ -57,6 +57,12 @@ type CloudStatus = {
   runtimes: {runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
     createdAt?: number; deadline?: number; verifiedAt?: number; releasedAt?: number;
     releasePolicy?: 'manual' | 'whenIdle'; createJob?: string; releaseJob?: string;
+    autoRenew?: boolean; keepAlive?: boolean; leaseMinutes?: number; renewedAt?: number;
+    keepAliveAt?: number; keepAliveError?: string;
+    snapshotAt?: number; snapshotBytes?: number; snapshotState?: 'saving' | 'saved' | 'failed';
+    snapshotMessage?: string; restoreState?: 'pending' | 'restoring' | 'restored' | 'failed' | 'none';
+    restoreMessage?: string; renewCount?: number; recoveredAt?: number;
+    renewFrom?: string; replacedBy?: string;
     releaseStatus: 'manual' | 'armed' | 'releasing' | 'released' | 'borrowed' | 'unverified' | 'manualRequired'}[];
   sessions: {sessionId: string; runtimeId: string; kernelId: string; status: string; verifiedAt?: number}[];
   jobs: Job[];
@@ -64,8 +70,10 @@ type CloudStatus = {
 ```
 
 倒计时用 `deadline - serverTime`，不是扣费保证。`whenIdle` 在创建时明确授权自动释放：
-**本次执行结束、取消、断开或到期后**尝试核实本次独占空闲会话，关闭后再核实实例无其他占用并释放。
-`manual` 必须手动操作。`released` 代表 GET 和列表均已回查。`unverified` / `manualRequired`
+**本次执行结束、取消、断开或到期后**尝试核实本次独占空闲会话，关闭后再核实实例无其他占用并释放；
+`whenIdle` 不允许同时启用 `autoRenew` 或 `keepAlive`。`manual` 必须手动操作。
+`autoRenew: true` 会在本地期限剩余不足一半（至少提前 1 分钟）时自动把 `deadline` 延后一个 `leaseMinutes`（即创建时的 `maxMinutes`）周期并记录 `renewedAt`，实例不会因本地倒计时停止派发或被自动释放；使用该实例的 `jupyterConnect`/`jupyterExecute` 作业不再被本地期限截断。启用后创建时在隐藏内核记录基线 pip 清单；每次成功的 `jupyterExecute`/`jupyterDisconnect` 结算后标记快照待保存，由后台打包 `/content`（排除 `.flow-*`、`drive`、`sample_data`、检查点与 `__pycache__`）及 `~/.cache/huggingface|torch|modelscope` 到目标设备插件私有状态目录 `cloud/snapshots/<account>/<keepId>.tar.gz`，元数据保存完整 `pip freeze` 清单，`packages` 另记录相对基线新增项供概览。后台约每 60 秒通过 `assignments` 检查实例是否仍存在；若被平台回收（`status: 'missing'`，不置 `lost`），创建内部 `colabRenew` 作业按相同规格重新申请实例，成功后旧记录标为 `replaced`（`replacedBy`），移除旧内核会话，新记录继承 `leaseMinutes`/`keepId`/`keepAlive`，上传快照分片解压恢复文件，并用完整 pip 清单与新实例当前环境比较，安装缺失或版本不同的 `name==version` 包（避免基础镜像同版本包干扰），记录 `restoreState`/`restoreMessage`/`renewCount`/`recoveredAt`。快照失败或恢复失败会记录 `snapshotState`/`restoreState` 并在稍后重试；`colabRelease` 确认释放后删除该 `keepId` 的快照文件与保活内核。`colabRenew` 需要对账时同样走 `cloudReconcile`，不会因未知结果重复申请。
+`keepAlive: true` 在无其他活动作业时约每 5 分钟通过已鉴权 `assignments` 连接实例，在一个路径为 `flow-keepalive.ipynb` 的独立隐藏内核上执行一次轻量 `pass` 心跳，并把最近成功时间/错误记入 `keepAliveAt`/`keepAliveError`；失败会缩短到约 1 分钟后重试。心跳只降低 Colab 空闲回收概率，不能绕过 Google 的平台回收、最长会话或配额限制。`autoRenew: false` 时实例被回收后 `status` 可变为 `missing` 并置 `lost`/`unverified`，不会自动重建或恢复。保活内核不影响用户会话，`colabRelease` 会在核实空闲前先删除这些隐藏内核。`released` 代表 GET 和列表均已回查。`unverified` / `manualRequired`
 不等于已释放，需对账或手动处理。自管 Jupyter 按钮看 `capabilities.local`。`job.output` 仅为当前
 进程最近 16 次有输出作业的脱敏纯文本节选（最多 2048 字符加省略号），不持久化；不得作为 HTML 渲染。
 `cloudReconcile` 沿用原 jobId。显示 `account.email`（若 OAuth 身份声明提供）或匿名 `account.id`，
@@ -73,6 +81,8 @@ type CloudStatus = {
 `specs[].memory`（系统内存/GPU 显存）与 `specs[].price.cuPerHour`（CU/小时参考估算，`estimated: true`）来自插件内置的 Colab 常见配置与社区实测参考表，仅供选择规格时参考；Google 未公布固定的 Pro/Pro+ CU 费率表，实际消耗以 Colab 资源面板及运行中 `ccu-info` 的 `consumptionRateHourly` 为准。`artifacts[].path` 是相对
 插件私有 state_dir 的归档路径，不是下载 URL。UI 不处理凭据、连接地址、代理或 iframe 登录。
 云端不可用时仍可使用基础插件。可选依赖见 `requirements.txt`，由目标端安装。
+
+**时限与复用的边界：** 自动续期延长插件本地租约并在实例被回收时自动重建、从本机私有快照恢复工作区与 pip 环境；保活只做周期性轻量执行。两者都会让实例继续消耗 CU，直到手动释放。同一实例存活期间，断开会话只会删除该会话内核并丢弃内核内变量，不会释放实例，运行环境、文件系统与已下载模型在后续新建/重连会话中仍可复用。快照保存在目标设备磁盘（占用本机空间；大模型传输和打包耗时更长），只包含 `/content`、常见模型缓存与 pip 冻结清单（恢复时按差异安装缺失/版本不同的包）；**内存中正在运行的进程、变量、未落盘结果不会恢复**，重建后需重新连接内核；Google 仍可能基于资源策略、最长会话时限或配额回收实例，续期/保活不能绕过这些限制。
 
 **OAuth 与 Colab 权益：** 插件复用 `google-colab-cli`（Apache-2.0）内置的公开 OAuth 客户端配置，
 并请求与其相同的公开 scope（`openid`、`userinfo.profile`、`userinfo.email`、

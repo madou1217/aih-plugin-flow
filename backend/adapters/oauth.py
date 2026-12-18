@@ -128,43 +128,52 @@ class OAuth:
             from google.oauth2.id_token import verify_oauth2_token
         except ImportError:
             raise CloudError('DEPENDENCY', '请安装 google-auth[requests]') from None
-        with http() as session:
+        for attempt in range(5):
             try:
-                result = receive(session, 'POST', GOOGLE + 'token', data={
-                    'client_id': self.client, 'client_secret': CLIENT_SECRET, **data})
-            except HttpError as exc:
-                if exc.status in (400, 401):
-                    raise CloudError('REAUTHORIZE', '授权失效，请在目标设备重新授权') from None
-                raise
-            # Never treat an access token or an unverified JWT as account identity.
-            identity = None
-            email = ''
-            if nonce or 'id_token' in result:
-                try:
-                    request = Request(session=session)
+                with http() as session:
+                    try:
+                        result = receive(session, 'POST', GOOGLE + 'token', data={
+                            'client_id': self.client, 'client_secret': CLIENT_SECRET, **data})
+                    except HttpError as exc:
+                        if exc.status in (400, 401):
+                            raise CloudError('REAUTHORIZE', '授权失效，请在目标设备重新授权') from None
+                        raise
+                    # Never treat an access token or an unverified JWT as account identity.
+                    identity = None
+                    email = ''
+                    if nonce or 'id_token' in result:
+                        try:
+                            request = Request(session=session)
 
-                    def certificates(url, **kwargs):
-                        return request(url, timeout=8, allow_redirects=False, **kwargs)
+                            def certificates(url, **kwargs):
+                                try:
+                                    return request(url, timeout=8, allow_redirects=False, **kwargs)
+                                except Exception:
+                                    raise CloudError('NETWORK', '无法校验 Google 身份证书，请稍后重试') from None
 
-                    claims = verify_oauth2_token(result['id_token'], certificates, self.client)
-                    if nonce:
-                        check(hmac.compare_digest(claims['nonce'], nonce), '授权校验失败')
-                    check(claims['sub'], '缺少身份')
-                    identity = digest([self.client, claims['sub']])[:32]
-                    raw_email = claims.get('email', '')
-                    if (isinstance(raw_email, str) and len(raw_email) <= 254
-                            and re.fullmatch(r'[^@\s]+@[^@\s]+', raw_email)):
-                        email = raw_email
-                except CloudError:
+                            claims = verify_oauth2_token(result['id_token'], certificates, self.client)
+                            if nonce:
+                                check(hmac.compare_digest(claims['nonce'], nonce), '授权校验失败')
+                            check(claims['sub'], '缺少身份')
+                            identity = digest([self.client, claims['sub']])[:32]
+                            raw_email = claims.get('email', '')
+                            if (isinstance(raw_email, str) and len(raw_email) <= 254
+                                    and re.fullmatch(r'[^@\s]+@[^@\s]+', raw_email)):
+                                email = raw_email
+                        except CloudError:
+                            raise
+                        except Exception:
+                            raise CloudError('IDENTITY', 'Google 身份校验失败，请重新授权') from None
+                if nonce:
+                    scopes = set(result.get('scope', '').split())
+                    check(COLAB_SCOPE in scopes, '授权范围不含 Colab 权限，请重新授权并同意所请求的范围', 'SCOPE')
+                check(result.get('access_token') and int(result.get('expires_in', 0)) > 60,
+                      '授权响应无效', 'REAUTHORIZE')
+                return result, identity, email
+            except CloudError as exc:
+                if exc.code != 'NETWORK' or attempt == 4:
                     raise
-                except Exception:
-                    raise CloudError('IDENTITY', 'Google 身份校验失败，请重新授权') from None
-        if nonce:
-            scopes = set(result.get('scope', '').split())
-            check(COLAB_SCOPE in scopes, '授权范围不含 Colab 权限，请重新授权并同意所请求的范围', 'SCOPE')
-        check(result.get('access_token') and int(result.get('expires_in', 0)) > 60,
-              '授权响应无效', 'REAUTHORIZE')
-        return result, identity, email
+                time.sleep(0.5 * (attempt + 1))
 
     def authorize(self, accounts, cancelled):
         nonce, data = _grant(cancelled)

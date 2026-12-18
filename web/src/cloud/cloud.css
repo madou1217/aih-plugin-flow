@@ -19,6 +19,8 @@
 .cloud-guide code { color: var(--accent); }
 .cloud-agree { display: flex; align-items: start; gap: 7px; font-size: 12px; color: var(--muted); }
 .cloud-agree input { flex: none; margin-top: 3px; accent-color: var(--accent); }
+.cloud-toggles { display: grid; gap: 7px; padding: 10px 12px; background: var(--soft); border-radius: 9px; }
+.cloud-toggles .hint { margin: 0; }
 .cloud-page .editor { height: clamp(165px, 28vh, 380px); flex: none; }
 .cloud-jobs { max-height: 200px; overflow: auto; display: grid; gap: 4px; padding: 3px; margin: -3px; }
 .cloud-output { font: 12px/1.6 var(--mono); background: var(--editor); padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 8px; max-height: 250px; overflow: auto; }

@@ -11,6 +11,11 @@ export type Machine = {
   runtimeId: string; spec: Spec; version: string; owned: boolean; status: string;
   releasePolicy?: 'manual' | 'whenIdle'; releaseStatus?: string; deadline?: number;
   createdAt?: number; verifiedAt?: number; releasedAt?: number; createJob?: string; releaseJob?: string;
+  autoRenew?: boolean; keepAlive?: boolean; leaseMinutes?: number; renewedAt?: number;
+  keepAliveAt?: number; keepAliveError?: string;
+  snapshotAt?: number; snapshotBytes?: number; snapshotState?: string; snapshotMessage?: string;
+  restoreState?: string; restoreMessage?: string; renewCount?: number; recoveredAt?: number;
+  renewFrom?: string; replacedBy?: string;
 };
 export type Kernel = { sessionId: string; runtimeId: string; kernelId: string; status: string; verifiedAt?: number };
 export type Job = {
@@ -36,7 +41,8 @@ export const actions: Record<string, string> = {
   colabAuthorize: 'Google 授权', colabSelectAccount: '切换当前账号', colabRevoke: '撤销授权',
   colabRefresh: '同步 Colab', colabCreate: '申请实例', colabRelease: '释放实例',
   jupyterConnect: '连接内核', jupyterReconnect: '重连原会话', jupyterExecute: '执行代码',
-  jupyterDisconnect: '断开会话', cloudCancel: '请求取消', cloudReconcile: '核实原作业'
+  jupyterDisconnect: '断开会话', cloudCancel: '请求取消', cloudReconcile: '核实原作业',
+  colabRenew: '自动续租重建'
 };
 export const labels: Record<string, string> = {
   queued: '排队中', running: '执行中', cancelling: '正在取消', cancelled: '已取消', failed: '失败',
@@ -44,7 +50,7 @@ export const labels: Record<string, string> = {
   creating: '申请中', pending: '等待分配', released: '已释放', missing: '未找到', identityChanged: '身份有变',
   borrowed: '借用', manualRequired: '需人工处理', unverified: '未核实', ready: '就绪', disconnected: '已断开',
   expired: '已到期', armed: '等待自动释放', releasing: '正在释放', manual: '手动释放',
-  starting: '启动中', connected_unverified: '待核实'
+  starting: '启动中', connected_unverified: '待核实', replaced: '已续租替换'
 };
 export const specLabel = (s: Spec) => [s.variant.replace('VARIANT_', ''), s.accelerator === 'NONE' ? '' : s.accelerator,
   s.shape === 'SHAPE_HIGHMEM' ? '高内存' : '标准内存'].filter(Boolean).join(' · ');

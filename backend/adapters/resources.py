@@ -1,10 +1,12 @@
 """Account-bound runtime receipts, tunnel assignment tracking and verified release."""
 
 import os
+from uuid import uuid4
 
+from . import persistence
 from .colab import Colab, spec, specs_from_usage
 from .journal import now
-from .jupyter import Jupyter, Local, execute
+from .jupyter import Jupyter, Local, execute, hidden_session
 from .transport import CloudError, HttpError, check, digest
 
 
@@ -87,6 +89,9 @@ def refresh(task, client):
                     old.update(lost=True, status='identityChanged', releaseStatus='manualRequired')
                 else:
                     old['verifiedAt'] = now()
+                    if old.get('autoRenew') and old.get('status') in ('missing', 'expired'):
+                        old['status'] = 'ready'
+                        old['keepAliveError'] = ''
                 rows[rid] = old
             else:
                 rows[rid] = dict(runtimeId=rid, spec=item_spec, version='',
@@ -96,7 +101,11 @@ def refresh(task, client):
                 continue
             if old.get('createJob') and not old.get('releasedAt'):
                 if old.get('receipt'):
-                    old.update(lost=True, status='missing', releaseStatus='unverified')
+                    if old.get('autoRenew') and not old.get('lost'):
+                        old['status'] = 'missing'
+                        old['keepAliveError'] = old.get('keepAliveError') or 'Colab 分配清单未找到实例，等待自动续租'
+                    else:
+                        old.update(lost=True, status='missing', releaseStatus='unverified')
                 rows[rid] = old
         db.set('runtimes:' + account['id'], rows)
     return 'succeeded', '已刷新 Colab 用量、规格资格及实例清单'
@@ -176,19 +185,226 @@ def create(task, client):
         row = find_created_row(db, client.account, job['jobId'])
     check(row and row.get('createJob') == job['jobId'], '找不到原实例申请记录', 'IDENTITY')
     old_key = row['runtimeId']
+    if row.get('autoRenew') and not row.get('keepId'):
+        row['keepId'] = uuid4().hex
+    minutes = max(1, int(row.get('leaseMinutes') or job.get('maxMinutes') or 30))
     with db.transaction():
         rows = resources(db, client.account)
         if old_key != rid:
             rows.pop(old_key, None)
         row.update(runtimeId=rid, endpoint=rid, spec=spec_value, version='', status='ready',
                    receipt=rid, identity=identity, verifiedAt=now())
+        if row.get('autoRenew'):
+            row['deadline'] = now() + minutes * 60000
         rows[rid] = row
         db.set('runtimes:' + client.account['id'], rows)
         db.patch(job['jobId'], runtimeId=rid, message='实例已分配，可连接独立内核会话')
     task.job = db.job(job['jobId'])
     if task.cancelled() or task.expired():
         return 'cancelled', '取消或超时后申请已成功，实例已登记，请查看释放状态'
-    return 'succeeded', '已取得 Colab 分配回执，可连接独立内核会话'
+    message = '已取得 Colab 分配回执，可连接独立内核会话'
+    if row.get('autoRenew'):
+        try:
+            conn = assignment.get('connection') or client.connection_for(rid, identity)
+            api = Jupyter(conn)
+            def reconnect():
+                return client.connection_for(rid, identity)
+            def remember_kernel(kid):
+                with db.transaction():
+                    current = resources(db, client.account).get(rid)
+                    if current is not None and not current.get('releasedAt'):
+                        known = list(current.get('keepAliveKernels') or [])
+                        previous = current.get('keepAliveKernel')
+                        if previous and previous not in known:
+                            known.append(previous)
+                        if kid not in known:
+                            known.append(kid)
+                        current.update(keepAliveKernel=kid, keepAliveKernels=known)
+                        save_runtime(db, client.account, current)
+            kid = api.keepalive('', on_created=remember_kernel)
+            session = hidden_session(conn, kid, row['keepId'])
+            if persistence.load_baseline(db, client.account['id'], row['keepId']) is None:
+                lines = persistence.capture_baseline(task.stopped, api, session, reconnect)
+                persistence.save_baseline(db, client.account['id'], row['keepId'], lines)
+            with db.transaction():
+                current = resources(db, client.account).get(rid)
+                if current is not None and not current.get('releasedAt'):
+                    current.update(keepAliveKernel=kid, keepAliveAt=now(), keepAliveTryAt=now(),
+                                   keepAliveError='')
+                    save_runtime(db, client.account, current)
+            message += '；已启用自动续期与工作区快照'
+            if row.get('keepAlive'):
+                message += '、保活心跳'
+        except CloudError as exc:
+            if task.stopped.is_set():
+                raise
+            with db.transaction():
+                current = resources(db, client.account).get(rid)
+                if current is not None and not current.get('releasedAt'):
+                    current['keepAliveError'] = ('保活/快照初始化待重试：' + str(exc))[:200]
+                    save_runtime(db, client.account, current)
+            message += '；保活/快照初始化待重试'
+    return 'succeeded', message
+
+
+def _forget_snapshot(db, account, row):
+    keep_id = row.get('keepId') or ''
+    if not keep_id:
+        return
+    try:
+        persistence.delete_keep(db, account['id'], keep_id)
+    except CloudError:
+        pass
+
+
+def _size_text(size):
+    value = int(size or 0)
+    if value >= 1024 * 1024 * 1024:
+        return f'{value / 1073741824:.2f} GB'
+    if value >= 1024 * 1024:
+        return f'{value / 1048576:.1f} MB'
+    if value >= 1024:
+        return f'{max(1, value // 1024)} KB'
+    return f'{value} B'
+
+
+def renew_row(job, old_row, start):
+    minutes = max(1, int(job.get('maxMinutes') or old_row.get('leaseMinutes') or 60))
+    return dict(runtimeId=job['runtimeId'], spec=job['spec'], version='', status='creating',
+                createdAt=start, deadline=start + minutes * 60000, releasePolicy='manual',
+                releaseStatus='manual', createJob=job['jobId'], autoRenew=True,
+                keepAlive=bool(old_row.get('keepAlive')), leaseMinutes=minutes,
+                keepId=job.get('keepId') or old_row.get('keepId') or '',
+                renewFrom=old_row['runtimeId'], restoreState='pending',
+                renewCount=int(old_row.get('renewCount') or 0) + 1, recoveredAt=0)
+
+
+def renew(task, client):
+    job, db = task.job, task.db
+    account, owner = client.account, client.account['id']
+    old_rid = job.get('renewFrom')
+    old = resources(db, account).get(old_rid)
+    check(old and old.get('autoRenew') and (old.get('keepId') or '') == (job.get('keepId') or ''),
+          '原自动续期记录不匹配，未重复申请', 'IDENTITY')
+    row = find_created_row(db, account, job['jobId'])
+    check(row and row.get('createJob') == job['jobId'], '找不到自动续租记录', 'IDENTITY')
+    keep_id = row.get('keepId') or old.get('keepId') or ''
+    has_snapshot = False
+    if keep_id:
+        try:
+            has_snapshot = persistence.load_meta(db, owner, keep_id) is not None
+        except CloudError:
+            has_snapshot = True
+    task.patch(message='正在按原规格重新申请实例')
+    assignment = _allocate(task, client)
+    rid, spec_value = assignment['runtimeId'], assignment['spec']
+    check(spec_value == job['spec'], '续租返回的规格与申请不符，请人工核实', 'IDENTITY')
+    identity = digest([rid, spec_value])
+    old_key = row['runtimeId']
+    minutes = max(1, int(row.get('leaseMinutes') or job.get('maxMinutes') or 60))
+    with db.transaction():
+        rows = resources(db, account)
+        if old_key != rid:
+            rows.pop(old_key, None)
+        row.update(runtimeId=rid, endpoint=rid, spec=spec_value, version='', status='ready',
+                   receipt=rid, identity=identity, verifiedAt=now(), keepAliveKernel='',
+                   deadline=now() + minutes * 60000,
+                   restoreState='restoring' if has_snapshot else 'none', restoreMessage='',
+                   recoveredAt=now(), releaseStatus='manual')
+        rows[rid] = row
+        current_old = rows.get(old_rid)
+        if current_old is not None:
+            current_old.update(status='replaced', releaseStatus='released', releasedAt=now(),
+                               lost=True, replacedBy=rid)
+            rows[old_rid] = current_old
+        db.set('runtimes:' + owner, rows)
+        all_sessions = db.get('sessions', {})
+        remaining = {sid: s for sid, s in all_sessions.items() if s.get('runtimeId') != old_rid}
+        if len(remaining) != len(all_sessions):
+            db.set('sessions', remaining)
+        db.patch(job['jobId'], runtimeId=rid, message='已自动续租新实例，正在恢复环境')
+    task.job = db.job(job['jobId'])
+    if task.cancelled() or task.expired():
+        return 'cancelled', '续租任务已取消或超时，但新实例已登记，请查看释放状态'
+    message = '已自动续租新实例'
+    try:
+        conn = assignment.get('connection') or client.connection_for(rid, identity)
+        api = Jupyter(conn)
+        def reconnect():
+            return client.connection_for(rid, identity)
+        def remember_kernel(kid):
+            with db.transaction():
+                current = resources(db, account).get(rid)
+                if current is not None and not current.get('releasedAt'):
+                    known = list(current.get('keepAliveKernels') or [])
+                    previous = current.get('keepAliveKernel')
+                    if previous and previous not in known:
+                        known.append(previous)
+                    if kid not in known:
+                        known.append(kid)
+                    current.update(keepAliveKernel=kid, keepAliveKernels=known)
+                    save_runtime(db, account, current)
+        kid = api.keepalive('', on_created=remember_kernel)
+        session = hidden_session(conn, kid, keep_id)
+        with db.transaction():
+            current = resources(db, account).get(rid)
+            if current is not None and not current.get('releasedAt'):
+                current.update(keepAliveKernel=kid, keepAliveAt=now(), keepAliveTryAt=now(), keepAliveError='')
+                save_runtime(db, account, current)
+        if keep_id and has_snapshot:
+            try:
+                def progress(text):
+                    with db.transaction():
+                        current_job = db.job(job['jobId'])
+                        if current_job['status'] == 'running':
+                            db.patch(job['jobId'], message=text)
+                restored = persistence.restore_snapshot(task.stopped, db, owner, keep_id, rid, api, session,
+                                                        reconnect, on_progress=progress)
+                if restored and restored.get('ok'):
+                    detail = f"已恢复快照（{_size_text(restored['bytes'])}，{restored['packages']} 个 pip 包）"
+                    if restored.get('warning'):
+                        detail += '；' + restored['warning']
+                    with db.transaction():
+                        current = resources(db, account).get(rid)
+                        if current is not None and not current.get('releasedAt'):
+                            current.update(restoreState='restored', restoreMessage=detail[:300])
+                            save_runtime(db, account, current)
+                    message += '，' + detail
+                else:
+                    detail = (restored or {}).get('warning') or '未找到可用快照'
+                    with db.transaction():
+                        current = resources(db, account).get(rid)
+                        if current is not None and not current.get('releasedAt'):
+                            current.update(restoreState='failed', restoreMessage=str(detail)[:300])
+                            save_runtime(db, account, current)
+                    message += '；快照恢复未完成：' + str(detail)[:120]
+            except CloudError as exc:
+                if task.stopped.is_set():
+                    raise
+                with db.transaction():
+                    current = resources(db, account).get(rid)
+                    if current is not None and not current.get('releasedAt'):
+                        current.update(restoreState='failed', restoreMessage=str(exc)[:300])
+                        save_runtime(db, account, current)
+                message += '；快照恢复未完成：' + str(exc)[:120]
+        if keep_id and persistence.load_baseline(db, owner, keep_id) is None:
+            lines = persistence.capture_baseline(task.stopped, api, session, reconnect)
+            persistence.save_baseline(db, owner, keep_id, lines)
+    except CloudError as exc:
+        if task.stopped.is_set():
+            raise
+        with db.transaction():
+            current = resources(db, account).get(rid)
+            if current is not None and not current.get('releasedAt'):
+                current['keepAliveError'] = ('续租后保活/快照恢复待重试：' + str(exc))[:200]
+                if current.get('restoreState') == 'restoring':
+                    current['restoreState'] = 'failed'
+                    current['restoreMessage'] = str(exc)[:300]
+                save_runtime(db, account, current)
+        message += '；保活/快照恢复待重试'
+    with db.transaction():
+        db.patch(job['jobId'], runtimeId=rid, message=message)
+    return 'succeeded', message
 
 
 def release(task, client):
@@ -206,6 +422,7 @@ def release(task, client):
                 with db.transaction():
                     row.update(status='released', releaseStatus='released', releasedAt=now(), lost=True)
                     save_runtime(db, client.account, row)
+                _forget_snapshot(db, client.account, row)
                 return 'succeeded', '实例已不在 Colab 分配清单中，已按释放核实'
             raise
         check(conn.spec == row['spec'], '目标实例规格与已确认版本不符', 'IDENTITY')
@@ -218,6 +435,7 @@ def release(task, client):
                 update(db, 'sessions', active[0]['sessionId'], None)
         else:
             check(not active, '还有未断开的会话，不释放', 'BUSY')
+        api.cleanup_keepalive(row.get('keepAliveKernels') or row.get('keepAliveKernel') or '')
         api.vacant()
         task.dispatch(message='仅释放已核实空闲的自建实例，等待回查')
         try:
@@ -234,6 +452,7 @@ def release(task, client):
             with db.transaction():
                 row.update(status='released', releaseStatus='released', releasedAt=now(), lost=True)
                 save_runtime(db, client.account, row)
+            _forget_snapshot(db, client.account, row)
             return 'succeeded', '已通过 Colab 分配清单回查确认释放'
     raise CloudError('UNVERIFIED', '释放结果未核实，请刷新或对账；不会重复删除')
 
@@ -260,12 +479,16 @@ def notebook(task, oauth, account, params):
             api.python()
             task.dispatch(identity=api.connection.identity)
         session = api.new_session(job['jobId'], resume=job.get('submitted', False),
-                                  saved_kernel=job.get('kernelId') or '')
+                                  saved_kernel=job.get('kernelId') or '',
+                                  ignore_kernels=(row.get('keepAliveKernel') or '',) if row else ())
         session.update(runtimeId=rid, owner=job['owner'], status='starting')
         sid = session['sessionId']
         with db.transaction():
             prior = db.get('sessions', {}).get(sid)
-            check(not prior or prior == session, '会话身份冲突，请人工核实', 'IDENTITY')
+            if prior:
+                same = all(prior.get(k) == session.get(k)
+                           for k in ('sessionId', 'kernelId', 'runtimeId', 'owner', 'identity', 'path'))
+                check(same, '会话身份冲突，请人工核实', 'IDENTITY')
             update(db, 'sessions', sid, session)
             db.patch(job['jobId'], sessionId=sid, kernelId=session['kernelId'])
         api.ready(session, task)

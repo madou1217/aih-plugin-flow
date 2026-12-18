@@ -7,13 +7,20 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from uuid import uuid4
 
-from . import contract, resources
+from . import contract, persistence, resources
 from .colab import Colab
 from .journal import Journal, Task, now
-from .jupyter import Local
+from .jupyter import Jupyter, Local, hidden_session
 from .oauth import OAuth
 from .transport import CloudError, HttpError, check, digest
+
+KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000
+PRESENCE_INTERVAL_MS = 60 * 1000
+SNAPSHOT_RETRY_MS = 2 * 60 * 1000
+RENEW_RETRY_MS = 5 * 60 * 1000
+KEEPALIVE_RETRY_MS = 60 * 1000
 
 
 class Cloud:
@@ -33,6 +40,9 @@ class Cloud:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._threads = set()
+        self._keep_alive_busy = set()
+        self._snapshot_busy = set()
+        self._presence_busy = set()
         with self.db.mutex:
             try:
                 self._recover()
@@ -154,7 +164,10 @@ class Cloud:
         if action == 'colabCreate':
             row = contract.project(job, 'runtimeId spec releasePolicy createdAt deadline')
             row.update(status='creating', version='', createJob=job['jobId'],
-                       releaseStatus='armed' if row['releasePolicy'] == 'whenIdle' else 'manual')
+                       releaseStatus='armed' if row['releasePolicy'] == 'whenIdle' else 'manual',
+                       autoRenew=bool(job.get('autoRenew')), keepAlive=bool(job.get('keepAlive')),
+                       leaseMinutes=int(job.get('maxMinutes') or 30),
+                       keepId=job.get('keepId', ''), restoreState='none', renewCount=0)
             resources.save_runtime(db, account, row)
         if action == 'colabRelease':
             row.update(releaseStatus='releasing', releaseJob=job['jobId'])
@@ -221,7 +234,7 @@ class Cloud:
             return resources.notebook(task, self.oauth, account, params)
         check(account, '请先在目标设备授权 Colab', 'REAUTHORIZE')
         handler = {'colabRefresh': resources.refresh, 'colabCreate': resources.create,
-                   'colabRelease': resources.release}[action]
+                   'colabRenew': resources.renew, 'colabRelease': resources.release}[action]
         return handler(task, Colab(self.oauth, account))
 
     def _authorize(self, task, account, params):
@@ -278,17 +291,27 @@ class Cloud:
                 resources.update(db, 'sessions', session['sessionId'], session)
         if not owner or not account or account['id'] != owner:
             return
-        if action == 'colabCreate':
+        if action in ('colabCreate', 'colabRenew'):
             row = resources.find_created_row(db, account, job['jobId'])
         else:
             row = resources.resources(db, account).get(job.get('runtimeId'))
         if not row or not row.get('createJob') or row.get('releasedAt'):
             return
-        if action == 'colabCreate' and not row.get('receipt'):
+        if action in ('colabCreate', 'colabRenew') and not row.get('receipt'):
             if status in ('failed', 'cancelled'):
                 resources.update(db, 'runtimes:' + job['owner'], row['runtimeId'], None)
+                if action == 'colabRenew':
+                    old = resources.resources(db, account).get(job.get('renewFrom'))
+                    if old and not old.get('releasedAt'):
+                        old['keepAliveError'] = ('自动续租未完成：' + str(job.get('message', '')))[:200]
+                        resources.save_runtime(db, account, old)
                 return
             row.update(status='unverified', releaseStatus='unverified')
+        if action == 'colabRenew' and status == 'unknown':
+            old = resources.resources(db, account).get(job.get('renewFrom'))
+            if old and not old.get('releasedAt'):
+                old['keepAliveError'] = '自动续租结果待核实，请先处理未知作业'
+                resources.save_runtime(db, account, old)
         if action == 'colabRelease':
             row.update(releaseStatus='unverified' if status == 'unknown' else 'manualRequired')
         if action in ('jupyterExecute', 'jupyterDisconnect') or (
@@ -296,6 +319,13 @@ class Cloud:
             row.update(cleanup=True, lastSession=job.get('sessionId'))
         if row.get('receipt') and resources.owned(row) and row['releaseStatus'] == 'unverified' and not row.get('releaseJob'):
             row.update(releaseStatus='armed' if row['releasePolicy'] == 'whenIdle' else 'manual')
+        if row.get('autoRenew') and row.get('receipt'):
+            if action == 'jupyterExecute' and status != 'unknown':
+                row['snapshotDue'] = True
+                row['snapshotRetryAt'] = 0
+            elif action == 'jupyterDisconnect' and status == 'succeeded':
+                row['snapshotDue'] = True
+                row['snapshotRetryAt'] = 0
         resources.save_runtime(db, account, row)
 
     def _recover(self):
@@ -316,26 +346,298 @@ class Cloud:
         self.db.interrupted.clear()
 
     def _watch(self):
-        # This clock is strictly local. No idle network traffic, polling kernels or refreshing tokens.
+        # Local clock and opt-in keepalive only; status reads never touch the network.
         while not self._stop.is_set():
             self._wake.wait(2)
             self._wake.clear()
             with self.db.mutex:
                 if self._stop.is_set():
                     break
+                ts = now()
+                active_jobs = self.db.jobs(active=True)
+                unresolved_jobs = self.db.unresolved()
                 for account in contract.account_rows(self.db).values():
                     if account['scope'] != 'full':
                         continue
                     for row in list(resources.resources(self.db, account).values()):
                         if row.get('releasedAt') or not resources.owned(row):
                             continue
-                        expired = row['deadline'] <= now()
+                        if row.get('autoRenew'):
+                            period = max(1, int(row.get('leaseMinutes') or 30)) * 60000
+                            if row['deadline'] - ts <= period // 2:
+                                with self.db.transaction():
+                                    row['deadline'] = ts + period
+                                    row['renewedAt'] = ts
+                                    if row.get('status') == 'expired':
+                                        row['status'] = 'ready'
+                                    resources.save_runtime(self.db, account, row)
+                        expired = not row.get('autoRenew') and row['deadline'] <= ts
                         if expired and row['status'] != 'expired':
                             with self.db.transaction():
                                 row['status'] = 'expired'
                                 resources.save_runtime(self.db, account, row)
                         if row['releaseStatus'] == 'armed' and (expired or row.get('cleanup')):
                             self._auto_release(account, row)
+                        rid = row['runtimeId']
+                        if row.get('autoRenew') and row.get('receipt') and not row.get('lost'):
+                            if row.get('status') == 'missing':
+                                if ts >= int(row.get('renewRetryAt') or 0) and len(active_jobs) < 6:
+                                    busy = any(j.get('owner') == account['id']
+                                               and (j.get('runtimeId') == rid or j.get('renewFrom') == rid)
+                                               for j in active_jobs + unresolved_jobs)
+                                    if not busy:
+                                        self._auto_renew_start(account, row, ts)
+                            else:
+                                if (row.get('status') in ('ready', 'available', 'expired')
+                                        and rid not in self._presence_busy
+                                        and ts - int(row.get('presenceAt') or 0) >= PRESENCE_INTERVAL_MS
+                                        and not any(j.get('runtimeId') == rid
+                                                    or (j.get('owner') == account['id']
+                                                        and j['action'] in contract.AUTH + ('colabRefresh',))
+                                                    for j in active_jobs)):
+                                    self._presence_busy.add(rid)
+                                    self._spawn_detached(self._auto_renew_presence, account['id'], rid)
+                                if (row.get('snapshotDue') and row.get('status') in ('ready', 'available')
+                                        and rid not in self._snapshot_busy
+                                        and ts >= int(row.get('snapshotRetryAt') or 0)
+                                        and not any(j.get('runtimeId') == rid
+                                                    or j.get('owner') == account['id']
+                                                    for j in active_jobs)):
+                                    self._snapshot_busy.add(rid)
+                                    with self.db.transaction():
+                                        row['snapshotState'] = 'saving'
+                                        row['snapshotMessage'] = '正在准备保存快照'
+                                        resources.save_runtime(self.db, account, row)
+                                    self._spawn_detached(self._workspace_snapshot, account['id'], rid)
+                        last_attempt = max(int(row.get('keepAliveAt') or 0),
+                                           int(row.get('keepAliveTryAt') or 0))
+                        interval = (KEEPALIVE_RETRY_MS if row.get('keepAliveError')
+                                    else KEEPALIVE_INTERVAL_MS)
+                        if (row.get('keepAlive') and not row.get('lost') and not expired
+                                and row.get('status') in ('ready', 'available')
+                                and rid not in self._keep_alive_busy
+                                and ts - last_attempt >= interval
+                                and not any(j.get('runtimeId') == rid
+                                            or j.get('owner') == account['id']
+                                            or j['action'] in contract.AUTH + ('colabRefresh',)
+                                            for j in active_jobs)):
+                            self._keep_alive_busy.add(rid)
+                            self._spawn_detached(self._keep_alive, account['id'], rid)
+
+    def _spawn_detached(self, function, *args):
+        def worker():
+            try:
+                function(*args)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True, name='flow.keepalive').start()
+
+    def _keep_alive_update(self, owner, rid, identity, **fields):
+        with self.db.mutex:
+            if self._stop.is_set() or self.db.db is None:
+                return False
+            accounts = contract.account_rows(self.db)
+            account = accounts.get(owner)
+            rows = resources.resources(self.db, account) if account else {}
+            current = rows.get(rid)
+            if not current or current.get('identity') != identity or current.get('releasedAt'):
+                return False
+            with self.db.transaction():
+                current.update(fields)
+                resources.save_runtime(self.db, account, current)
+            return True
+
+    def _record_hidden_kernel(self, owner, rid, identity, kid):
+        with self.db.mutex:
+            if self._stop.is_set() or self.db.db is None:
+                return
+            account = contract.account_rows(self.db).get(owner)
+            row = resources.resources(self.db, account).get(rid) if account else None
+            if not row or row.get('identity') != identity or row.get('releasedAt'):
+                return
+            known = list(row.get('keepAliveKernels') or [])
+            previous = row.get('keepAliveKernel')
+            if previous and previous not in known:
+                known.append(previous)
+            if kid not in known:
+                known.append(kid)
+            with self.db.transaction():
+                row.update(keepAliveKernel=kid, keepAliveKernels=known)
+                resources.save_runtime(self.db, account, row)
+
+    def _keep_alive(self, owner, rid):
+        identity = None
+        try:
+            with self.db.mutex:
+                if self._stop.is_set():
+                    return
+                account = contract.account_rows(self.db).get(owner)
+                row = resources.resources(self.db, account).get(rid) if account else None
+                if (not account or account.get('scope') != 'full' or not row or row.get('releasedAt')
+                        or row.get('lost') or not row.get('identity')):
+                    return
+                account, identity = dict(account), row['identity']
+                saved_kernel = row.get('keepAliveKernel') or ''
+                auto_renew = bool(row.get('autoRenew'))
+            client = Colab(self.oauth, account)
+            try:
+                conn = client.connection_for(rid, identity)
+            except CloudError as exc:
+                if exc.code == 'NOT_FOUND':
+                    if auto_renew:
+                        self._keep_alive_update(owner, rid, identity, status='missing',
+                                                keepAliveTryAt=now(),
+                                                keepAliveError='Colab 分配清单未找到实例，等待自动续租')
+                    else:
+                        self._keep_alive_update(owner, rid, identity, lost=True, status='missing',
+                                                releaseStatus='unverified', keepAliveTryAt=now(),
+                                                keepAliveError='Colab 分配清单未找到实例，可能已被平台回收；请刷新核实')
+                    return
+                raise
+            def remember(kid):
+                self._record_hidden_kernel(owner, rid, identity, kid)
+            kid = Jupyter(conn).keepalive(saved_kernel, on_created=remember)
+            self._keep_alive_update(owner, rid, identity, keepAliveAt=now(),
+                                    keepAliveTryAt=now(), keepAliveKernel=kid, keepAliveError='')
+        except CloudError as exc:
+            if identity:
+                self._keep_alive_update(owner, rid, identity, keepAliveTryAt=now(),
+                                        keepAliveError=('保活失败：' + str(exc))[:200])
+        except Exception:
+            if identity:
+                self._keep_alive_update(owner, rid, identity, keepAliveTryAt=now(),
+                                        keepAliveError='保活心跳失败，请检查网络、依赖或实例状态')
+        finally:
+            with self.db.mutex:
+                self._keep_alive_busy.discard(rid)
+
+    def _auto_renew_start(self, account, row, ts):
+        owner, rid = account['id'], row['runtimeId']
+        with self.db.transaction():
+            if not row.get('keepId'):
+                row['keepId'] = uuid4().hex
+            row['status'] = 'missing'
+            row['renewRetryAt'] = ts + RENEW_RETRY_MS
+            row['keepAliveError'] = '实例已被回收，正在自动续租'
+            resources.save_runtime(self.db, account, row)
+            job = contract.new_renew_job(owner, row)
+            new_row = resources.renew_row(job, row, ts)
+            resources.save_runtime(self.db, account, new_row)
+            self.db.record(job)
+        self._spawn(self._run, job['jobId'], {})
+
+    def _auto_renew_presence(self, owner, rid):
+        identity = None
+        try:
+            with self.db.mutex:
+                if self._stop.is_set() or self.db.db is None:
+                    return
+                account = contract.account_rows(self.db).get(owner)
+                row = resources.resources(self.db, account).get(rid) if account else None
+                if (not account or account.get('scope') != 'full' or not row or row.get('releasedAt')
+                        or row.get('lost') or not row.get('identity') or not row.get('autoRenew')):
+                    return
+                account, identity, status = dict(account), row['identity'], row.get('status')
+            client = Colab(self.oauth, account)
+            try:
+                client.connection_for(rid, identity)
+            except CloudError as exc:
+                if exc.code == 'NOT_FOUND':
+                    self._keep_alive_update(owner, rid, identity, presenceAt=now(), status='missing',
+                                            keepAliveError='Colab 分配清单未找到实例，等待自动续租')
+                    return
+                raise
+            fields = dict(presenceAt=now())
+            if status == 'missing':
+                fields.update(status='ready', keepAliveError='')
+            self._keep_alive_update(owner, rid, identity, **fields)
+        except CloudError as exc:
+            if identity:
+                self._keep_alive_update(owner, rid, identity, presenceAt=now(),
+                                        keepAliveError=('实例检查失败：' + str(exc))[:200])
+        except Exception:
+            if identity:
+                self._keep_alive_update(owner, rid, identity, presenceAt=now(),
+                                        keepAliveError='实例状态检查失败，请检查网络或实例状态')
+        finally:
+            with self.db.mutex:
+                self._presence_busy.discard(rid)
+
+    def _workspace_snapshot(self, owner, rid):
+        identity = None
+        try:
+            with self.db.mutex:
+                if self._stop.is_set() or self.db.db is None:
+                    return
+                account = contract.account_rows(self.db).get(owner)
+                row = resources.resources(self.db, account).get(rid) if account else None
+                if (not account or account.get('scope') != 'full' or not row or row.get('releasedAt')
+                        or row.get('lost') or not row.get('identity') or not row.get('autoRenew')
+                        or not row.get('receipt') or not row.get('keepId')):
+                    return
+                account, identity = dict(account), row['identity']
+                keep_id, saved_kernel = row['keepId'], row.get('keepAliveKernel') or ''
+            client = Colab(self.oauth, account)
+            def reconnect():
+                return client.connection_for(rid, identity)
+            try:
+                conn = reconnect()
+            except CloudError as exc:
+                if exc.code == 'NOT_FOUND':
+                    self._keep_alive_update(owner, rid, identity, status='missing',
+                                            snapshotState='failed', snapshotMessage='实例已被回收，等待自动续租',
+                                            snapshotRetryAt=now() + SNAPSHOT_RETRY_MS,
+                                            keepAliveError='Colab 分配清单未找到实例，等待自动续租')
+                    return
+                raise
+            api = Jupyter(conn)
+            def keep_kernel(kid):
+                self._record_hidden_kernel(owner, rid, identity, kid)
+            kid = api.keepalive(saved_kernel, on_created=keep_kernel)
+            self._keep_alive_update(owner, rid, identity, keepAliveKernel=kid,
+                                    keepAliveAt=now(), keepAliveTryAt=now())
+            session = hidden_session(conn, kid, keep_id)
+            if persistence.load_baseline(self.db, owner, keep_id) is None:
+                lines = persistence.capture_baseline(self._stop, api, session, reconnect)
+                persistence.save_baseline(self.db, owner, keep_id, lines)
+            def progress(message):
+                self._keep_alive_update(owner, rid, identity, snapshotMessage=message)
+            meta = persistence.take_snapshot(self._stop, self.db, owner, keep_id, rid, api, session,
+                                             reconnect, on_progress=progress)
+            updated = self._keep_alive_update(
+                owner, rid, identity, snapshotAt=meta['createdAt'], snapshotBytes=meta['bytes'],
+                snapshotState='saved', snapshotMessage='', snapshotDue=False, snapshotRetryAt=0,
+                keepAliveAt=now(), keepAliveTryAt=now(), keepAliveError='')
+            if not updated and not self._stop.is_set():
+                with self.db.mutex:
+                    if self._stop.is_set() or self.db.db is None:
+                        return
+                    account_now = contract.account_rows(self.db).get(owner)
+                    rows = resources.resources(self.db, account_now) if account_now else {}
+                    if not any(r.get('keepId') == keep_id and not r.get('releasedAt') and not r.get('lost')
+                               for r in rows.values()):
+                        persistence.delete_keep(self.db, owner, keep_id)
+        except CloudError as exc:
+            if self._stop.is_set():
+                return
+            if identity:
+                if exc.code == 'NOT_FOUND':
+                    self._keep_alive_update(owner, rid, identity, status='missing',
+                                            snapshotState='failed', snapshotMessage='实例已被回收，等待自动续租',
+                                            snapshotRetryAt=now() + SNAPSHOT_RETRY_MS,
+                                            keepAliveError='Colab 分配清单未找到实例，等待自动续租')
+                else:
+                    self._keep_alive_update(owner, rid, identity, snapshotState='failed',
+                                            snapshotMessage=str(exc)[:200],
+                                            snapshotRetryAt=now() + SNAPSHOT_RETRY_MS)
+        except Exception:
+            if identity and not self._stop.is_set():
+                self._keep_alive_update(owner, rid, identity, snapshotState='failed',
+                                        snapshotMessage='工作区快照保存失败，请检查本机磁盘、目录权限或实例状态',
+                                        snapshotRetryAt=now() + SNAPSHOT_RETRY_MS)
+        finally:
+            with self.db.mutex:
+                self._snapshot_busy.discard(rid)
 
     def retire_summary(self) -> str:
         """Plain-text obligations the user must see before stopping this instance."""
@@ -365,7 +667,7 @@ class Cloud:
             lines.append('已连接内核会话 ' + str(len(kernels)) + ' 个：' + '、'.join(
                 s['sessionId'] for s in kernels[:8]))
         if accounts or active or unresolved or owned_live or borrowed or kernels:
-            lines.append('停用或退役不会释放云端实例，自动回收将暂停，也不会撤销已授权账号；'
+            lines.append('停用或退役不会释放云端实例，自动回收、自动续期、保活与工作区快照保存将暂停，也不会撤销已授权账号；'
                          '请先在插件内断开会话、释放自建实例并核实待处理作业。')
         text = '\n'.join(lines)
         return text if len(text) <= 3500 else text[:3490] + '…（摘要过长，请在插件内核对）'

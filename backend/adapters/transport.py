@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 from contextlib import contextmanager
 from importlib.util import find_spec
 
@@ -60,14 +61,25 @@ def http():
 
 
 def receive(session, method, url, *, limit=4 << 20, binary=False, timeout=(4, 12), xssi=False, **kwargs):
-    with session.request(method, url, allow_redirects=False, timeout=timeout,
-                         stream=True, **kwargs) as response:
-        if not 200 <= response.status_code < 300:
-            raise HttpError(response.status_code)
-        data = bytearray()
-        for chunk in response.iter_content(65536):
-            check(len(data) + len(chunk) <= limit, '响应超过上限', 'RESPONSE_SIZE')
-            data.extend(chunk)
+    attempts = 5 if str(method).upper() in ('GET', 'HEAD', 'PUT', 'DELETE') else 1
+    result = None
+    for attempt in range(attempts):
+        try:
+            with session.request(method, url, allow_redirects=False, timeout=timeout,
+                                 stream=True, **kwargs) as response:
+                if not 200 <= response.status_code < 300:
+                    raise HttpError(response.status_code)
+                data = bytearray()
+                for chunk in response.iter_content(65536):
+                    check(len(data) + len(chunk) <= limit, '响应超过上限', 'RESPONSE_SIZE')
+                    data.extend(chunk)
+        except CloudError:
+            raise
+        except Exception:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+            continue
         if binary:
             return bytes(data)
         try:
@@ -79,3 +91,4 @@ def receive(session, method, url, *, limit=4 << 20, binary=False, timeout=(4, 12
             raise CloudError('PROTOCOL', '目标未返回有效的 JSON') from None
         check(isinstance(result, (dict, list)), '目标响应格式错误', 'PROTOCOL')
         return result
+    raise CloudError('NETWORK', '目标不可达或连接中断，请对账后处理')

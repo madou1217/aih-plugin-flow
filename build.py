@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 MODULES = ('main', 'store', 'graph', 'runner', 'processes')
-ADAPTERS = ('__init__', 'cloud', 'colab', 'contract', 'journal', 'jupyter', 'oauth', 'output', 'resources', 'transport', 'vault')
+ADAPTERS = ('__init__', 'cloud', 'colab', 'contract', 'journal', 'jupyter', 'oauth', 'output', 'persistence', 'resources', 'transport', 'vault')
 UI = 'ui/aih.flow.ui'
 
 
